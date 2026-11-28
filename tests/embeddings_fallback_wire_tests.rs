@@ -17,7 +17,7 @@ use axum::{
     Json, Router,
 };
 use llama_r::config::{Config, ProviderKind};
-use llama_r::runtime::build_provider_stack;
+use llama_r::runtime::{build_provider_stack, load_router_config};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use tempfile::TempDir;
@@ -150,7 +150,8 @@ async fn opencode_stack_embeds_through_openai_compatible_fallback() {
         ..Config::default()
     };
 
-    let stack = build_provider_stack(&cfg).expect("provider stack must build");
+    let stack =
+        build_provider_stack(&cfg, &load_router_config()).expect("provider stack must build");
     let embeddings = stack
         .embeddings
         .expect("OPENAI_BASE_URL + OPENROUTER_API_KEY must supply embeddings");
@@ -271,7 +272,8 @@ async fn openrouter_base_with_api_v1_suffix_embeds_at_a_single_path() {
         ..Config::default()
     };
 
-    let stack = build_provider_stack(&cfg).expect("provider stack must build");
+    let stack =
+        build_provider_stack(&cfg, &load_router_config()).expect("provider stack must build");
     let embeddings = stack
         .embeddings
         .expect("OPENAI_BASE_URL + OPENROUTER_API_KEY must supply embeddings");

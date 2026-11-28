@@ -583,9 +583,9 @@ async fn world_with_verifier(
         router_config: RwLock::new(Arc::new(RouterConfig::default())),
         router_healthy: AtomicBool::new(false),
         approval_gate: Arc::new(ApprovalGate::default()),
-        auto_decider: None,
+        auto_decider: RwLock::new(None),
         compactor: Arc::new(NoopCompactor),
-        selector: Arc::new(CurrentModelSelector),
+        selector: RwLock::new(Arc::new(CurrentModelSelector)),
         execution_store: Arc::new(
             SqliteExecutionStore::new(temp.path().join("exec.db")).expect("execution store opens"),
         ),

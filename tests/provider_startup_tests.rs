@@ -21,7 +21,7 @@ use llama_r::context::store::ContextStore;
 use llama_r::domain::models::{ChatMessage, ChatRequest, ChatResponse, ChatStreamEvent, ModelInfo};
 use llama_r::ports::mcp::McpServerRegistry;
 use llama_r::providers::LLMProvider;
-use llama_r::runtime::{build_app_state, build_provider_stack, build_router};
+use llama_r::runtime::{build_app_state, build_provider_stack, build_router, load_router_config};
 use llama_r::services::agent_registry::AgentRegistry;
 use llama_r::services::skill_manager::SkillManager;
 use std::collections::VecDeque;
@@ -186,7 +186,8 @@ fn opencode_without_ollama_has_no_embeddings_and_health_says_why() {
     let _lock = test_lock();
     let _env = EnvGuard::fresh();
 
-    let stack = build_provider_stack(&config(ProviderKind::OpenCode)).expect("build stack");
+    let stack = build_provider_stack(&config(ProviderKind::OpenCode), &load_router_config())
+        .expect("build stack");
     assert!(
         stack.embeddings.is_none(),
         "OpenCode with no OLLAMA_URL has no embeddings provider"
@@ -237,7 +238,7 @@ fn opencode_and_anthropic_use_embeddings_fallback_when_url_and_key_are_configure
     for kind in [ProviderKind::OpenCode, ProviderKind::Anthropic] {
         let mut cfg = config(kind);
         cfg.openai_base_url = Some("https://example.test/v1".to_string());
-        let stack = build_provider_stack(&cfg).expect("build stack");
+        let stack = build_provider_stack(&cfg, &load_router_config()).expect("build stack");
         assert!(
             stack.embeddings.is_some(),
             "{kind}: OPENAI_BASE_URL + OPENROUTER_API_KEY must supply an embedder"
@@ -255,7 +256,8 @@ fn openrouter_uses_its_embeddings_adapter() {
     let _lock = test_lock();
     let _env = EnvGuard::fresh();
 
-    let stack = build_provider_stack(&config(ProviderKind::OpenRouter)).expect("build stack");
+    let stack = build_provider_stack(&config(ProviderKind::OpenRouter), &load_router_config())
+        .expect("build stack");
     // OLLAMA_URL is empty, so this could only be the OpenRouter embeddings
     // adapter — proving the provider selects all three services together.
     assert!(stack.embeddings.is_some());
@@ -455,7 +457,7 @@ fn all_six_provider_kinds_build_a_stack_without_a_network() {
         ProviderKind::Anthropic,
         ProviderKind::Gemini,
     ] {
-        let stack = build_provider_stack(&config(kind))
+        let stack = build_provider_stack(&config(kind), &load_router_config())
             .unwrap_or_else(|err| panic!("{kind} must build a stack: {err}"));
         assert_eq!(stack.provider_name, kind.to_string());
         assert_eq!(stack.default_model, "test-model");
@@ -471,7 +473,7 @@ fn direct_provider_capabilities_are_honest_and_keys_never_leak() {
     // OpenAI-compatible and Gemini document an embeddings endpoint; their
     // stacks carry an adapter for it.
     for kind in [ProviderKind::OpenAiCompatible, ProviderKind::Gemini] {
-        let stack = build_provider_stack(&config(kind)).expect("stack");
+        let stack = build_provider_stack(&config(kind), &load_router_config()).expect("stack");
         assert!(stack.embeddings.is_some(), "{kind} serves embeddings");
         let response = health_response(stack);
         assert!(response.provider.embeddings, "{kind}");
@@ -482,7 +484,8 @@ fn direct_provider_capabilities_are_honest_and_keys_never_leak() {
 
     // Anthropic publishes no embeddings endpoint. With OLLAMA_URL empty there
     // is no fallback, so the gap is reported instead of faked.
-    let stack = build_provider_stack(&config(ProviderKind::Anthropic)).expect("stack");
+    let stack = build_provider_stack(&config(ProviderKind::Anthropic), &load_router_config())
+        .expect("stack");
     assert!(stack.embeddings.is_none());
     let response = health_response(stack);
     assert!(!response.provider.embeddings);
@@ -517,7 +520,7 @@ async fn a_custom_profile_overrides_the_direct_chat_and_embeddings_endpoints() {
 
     let mut cfg = config(ProviderKind::OpenAiCompatible);
     cfg.embedding_dimensions = 3;
-    let stack = build_provider_stack(&cfg).expect("stack");
+    let stack = build_provider_stack(&cfg, &load_router_config()).expect("stack");
     assert_eq!(
         stack.provider.get_base_url(),
         url,
@@ -561,17 +564,19 @@ async fn enabling_routing_installs_the_default_decision_router_for_direct_provid
     let _env = EnvGuard::fresh();
     std::env::set_var("ROUTER_ENABLED", "true");
 
-    // None of the three direct providers exposes a d1 decisions endpoint, so
-    // the stack itself carries no router — but enabling routing must still
-    // install the separate llama.cpp decision model, exactly as on Ollama.
-    let stack = build_provider_stack(&config(ProviderKind::Anthropic)).expect("stack");
-    assert!(stack.router.is_none());
+    // Anthropic exposes no d1 decisions endpoint, but the shared router helper
+    // now attaches the separate llama.cpp decision model at stack-build time —
+    // on boot AND on a settings Apply — so no path can leave `enabled = true`
+    // with `stack.router = None`.
+    let stack = build_provider_stack(&config(ProviderKind::Anthropic), &load_router_config())
+        .expect("stack");
+    assert!(stack.router.is_some());
     let state = state_for(stack);
     assert!(state.router_config_snapshot().enabled);
     let services = state.services_snapshot().await;
     assert!(
         services.router.is_some(),
-        "build_app_state must install the llama.cpp router when routing is enabled"
+        "the state must keep the llama.cpp router when routing is enabled"
     );
 }
 
@@ -586,13 +591,15 @@ async fn native_direct_adapters_use_their_built_in_key_variable_names() {
     std::env::set_var("ANTHROPIC_API_KEY", "anthropic-builtin-key");
     std::env::set_var("GEMINI_API_KEY", "gemini-builtin-key");
 
-    let anthropic = build_provider_stack(&config(ProviderKind::Anthropic)).expect("stack");
+    let anthropic = build_provider_stack(&config(ProviderKind::Anthropic), &load_router_config())
+        .expect("stack");
     anthropic
         .provider
         .chat(direct_chat_request())
         .await
         .expect("anthropic chat");
-    let gemini = build_provider_stack(&config(ProviderKind::Gemini)).expect("stack");
+    let gemini =
+        build_provider_stack(&config(ProviderKind::Gemini), &load_router_config()).expect("stack");
     gemini
         .provider
         .chat(direct_chat_request())

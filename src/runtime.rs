@@ -125,6 +125,52 @@ pub fn build_context_enricher(
     Arc::new(enricher)
 }
 
+/// Load `RouterConfig` once for a boot or a settings Apply. An unusable value is
+/// never fatal: warn (naming the offending variable, never a secret) and fall
+/// back to the inert defaults, exactly as both paths did before this helper
+/// existed. Sharing it means one load decides the router, its thresholds and
+/// the companions that wrap it.
+pub fn load_router_config() -> Arc<RouterConfig> {
+    match RouterConfig::load() {
+        Ok(config) => Arc::new(config),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "Invalid router configuration; falling back to defaults (routing disabled)"
+            );
+            Arc::new(RouterConfig::default())
+        }
+    }
+}
+
+/// Attach the separate llama.cpp d1 router for a provider whose own API has no
+/// decision endpoint (Ollama, OpenAI-compatible, Anthropic, Gemini). Shared by
+/// boot and by `build_provider_stack`: a settings Apply that enables routing on
+/// one of those providers must install a real router, not leave the stack with
+/// `None` while `router_config.enabled` says true (health would then advertise a
+/// router that cannot answer). A caller that already supplied a router — a
+/// native OpenRouter/OpenCode one or a test fake — keeps it untouched.
+fn attach_llama_cpp_router(
+    router: &mut Option<Arc<dyn DecisionRouter>>,
+    router_config: &RouterConfig,
+) {
+    if router.is_some() || !router_config.enabled {
+        return;
+    }
+    tracing::info!(
+        url = %router_config.url,
+        model = %router_config.model,
+        "Decision router initialized"
+    );
+    // `RouterConfig::load` already rejected an empty URL/model and a zero
+    // timeout, so a config that reaches here is a usable origin.
+    *router = Some(Arc::new(LlamaCppRouter::new(
+        router_config.url.clone(),
+        router_config.model.clone(),
+        router_config.timeout_ms,
+    )));
+}
+
 /// Build the `Auto` decider from the **same** `DecisionRouter` the routing
 /// ladder uses, with `RouterConfig`'s `min_confidence` as its default threshold.
 /// Kept as a pure helper so the wiring can be tested without boot, env or a
@@ -253,35 +299,14 @@ pub fn build_app_state_with_gate(
     // the optional `router.toml` overlay. An unusable config must not stop a
     // server that otherwise works: warn — the message names the offending
     // variable — and fall back to the inert defaults, routing off.
-    let router_config = match RouterConfig::load() {
-        Ok(config) => config,
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                "Invalid router configuration; falling back to defaults (routing disabled)"
-            );
-            RouterConfig::default()
-        }
-    };
+    let router_config = load_router_config();
     // The stack carries the decision router. Callers that already installed one
-    // (a test fake, or a future settings-driven build) keep theirs; otherwise the
-    // default Ollama-compatible router is built from the boot configuration.
-    if stack.router.is_none() {
-        stack.router = if router_config.enabled {
-            tracing::info!(
-                url = %router_config.url,
-                model = %router_config.model,
-                "Decision router initialized"
-            );
-            Some(Arc::new(LlamaCppRouter::new(
-                router_config.url.clone(),
-                router_config.model.clone(),
-                router_config.timeout_ms,
-            )))
-        } else {
-            tracing::info!("Router disabled via ROUTER_ENABLED=false");
-            None
-        };
+    // (a test fake, a native OpenRouter/OpenCode adapter, or a stack built by a
+    // settings Apply with the same router config) keep theirs; the shared helper
+    // attaches the llama.cpp d1 router only when none exists and routing is on.
+    attach_llama_cpp_router(&mut stack.router, &router_config);
+    if !router_config.enabled {
+        tracing::info!("Router disabled via ROUTER_ENABLED=false");
     }
 
     // The automatic-approval decider wraps the very router the routing ladder
@@ -349,12 +374,12 @@ pub fn build_app_state_with_gate(
         known_mcp_servers: RwLock::new(known_mcp_servers),
         mcp_registry,
         history_store,
-        router_config: RwLock::new(Arc::new(router_config)),
+        router_config: RwLock::new(router_config),
         router_healthy: AtomicBool::new(false),
         approval_gate,
-        auto_decider,
+        auto_decider: RwLock::new(auto_decider),
         compactor,
-        selector,
+        selector: RwLock::new(selector),
         execution_store,
         delegator: OnceLock::new(),
         channel_verifier: Arc::new(crate::adapters::channel::HmacSha256Verifier),
@@ -462,6 +487,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
 pub async fn build_runtime(logs: Arc<Mutex<VecDeque<String>>>) -> Result<Runtime, AppError> {
     let mut config = Config::from_env()?;
+    // One boot load decides the router, its thresholds and every stack built
+    // here (the startup probe, interactive setup and the final stack).
+    let router_config = load_router_config();
 
     if let Err(err) = crate::core::paths::ensure_dirs() {
         tracing::error!(error = %err, "Failed to create data directories");
@@ -536,7 +564,9 @@ pub async fn build_runtime(logs: Arc<Mutex<VecDeque<String>>>) -> Result<Runtime
     // stack itself is rebuilt below with RAG/agent-runtime attached; only its
     // chat provider is needed at this point.
     let mut provider_impl: Arc<dyn LLMProvider + Send + Sync> =
-        build_provider_stack(&config)?.provider.clone();
+        build_provider_stack(&config, &router_config)?
+            .provider
+            .clone();
 
     tracing::info!(provider_url = %provider_impl.get_base_url(), "Verifying LLM provider health");
     let health_ok = provider_impl.health_check().await.is_ok();
@@ -679,7 +709,7 @@ pub async fn build_runtime(logs: Arc<Mutex<VecDeque<String>>>) -> Result<Runtime
     // the user entered; otherwise build one from the boot configuration.
     let stack = match setup_stack {
         Some(stack) => stack,
-        None => build_provider_stack(&config)?,
+        None => build_provider_stack(&config, &router_config)?,
     };
     // Build the companions FROM THE SELECTED STACK. Doing it from `config` (the
     // old behaviour) meant a non-Ollama provider got a broken Ollama embedder
@@ -724,7 +754,8 @@ pub async fn build_runtime(logs: Arc<Mutex<VecDeque<String>>>) -> Result<Runtime
         let guard = state.services.read().await;
         (**guard).clone()
     };
-    build_companions_for_state(&state, &config, &mut stack);
+    let boot_router_config = state.router_config_snapshot();
+    build_companions_for_state(&state, &config, &boot_router_config, &mut stack);
     state.replace_services(stack).await;
 
     // Approval reaper (Task 3): resume turns parked on a decision a human made
@@ -1203,22 +1234,15 @@ pub fn openai_compatible_embeddings_fallback(
 /// to each adapter as a separate argument and never placed in a URL, an error
 /// string or a log line. A capability an upstream cannot offer is reported as
 /// missing rather than faked, so health can degrade honestly.
-pub fn build_provider_stack(config: &Config) -> Result<ProviderStack, AppError> {
-    // Routing is inert by default, mirroring the Ollama path in
-    // `build_app_state`. Its tuning lives in `RouterConfig`, not `Config`;
-    // loading it here is what gives the non-Ollama decision adapters the
-    // operator's `ROUTER_MODEL`/`ROUTER_TIMEOUT_MS` instead of hard-coded values.
-    // An unusable config is non-fatal, exactly as on the Ollama boot path.
-    let router_config = match RouterConfig::load() {
-        Ok(loaded) => loaded,
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                "Invalid router configuration; falling back to defaults (routing disabled)"
-            );
-            RouterConfig::default()
-        }
-    };
+pub fn build_provider_stack(
+    config: &Config,
+    router_config: &RouterConfig,
+) -> Result<ProviderStack, AppError> {
+    // `RouterConfig` is loaded exactly once by the caller (boot or a settings
+    // Apply) and passed in, so the stack's router, the state's router thresholds
+    // and the companions wrapping that router cannot disagree. Routing is still
+    // inert by default; an unusable config was already downgraded to defaults by
+    // `load_router_config`, never made fatal to a working server.
 
     // Profile overlays (`providers.toml`) are read once and passed into the
     // direct adapters below, so a custom `api_key_env` or `base_url` reaches
@@ -1231,7 +1255,7 @@ pub fn build_provider_stack(config: &Config) -> Result<ProviderStack, AppError> 
 
     let provider: Arc<dyn LLMProvider + Send + Sync>;
     let embeddings: Option<Arc<dyn EmbeddingProvider>>;
-    let router: Option<Arc<dyn DecisionRouter>>;
+    let mut router: Option<Arc<dyn DecisionRouter>>;
 
     match config.provider {
         ProviderKind::Ollama => {
@@ -1359,6 +1383,13 @@ pub fn build_provider_stack(config: &Config) -> Result<ProviderStack, AppError> 
             router = None;
         }
     }
+
+    // The native decision adapters (OpenRouter/OpenCode) installed a router in
+    // their arm; Ollama, OpenAI-compatible, Anthropic and Gemini have no d1
+    // endpoint of their own. Attach the separate llama.cpp router on that path
+    // from the SAME config that produced the state's thresholds, so an Apply
+    // never leaves `router_config.enabled = true` with `stack.router = None`.
+    attach_llama_cpp_router(&mut router, router_config);
 
     tracing::info!(provider = %config.provider, "Provider stack initialized");
 
@@ -1717,9 +1748,9 @@ impl CompanionHandles {
             context_store: state.context_store.clone(),
             history_store: state.history_store.clone(),
             approval_gate: state.approval_gate.clone(),
-            auto_decider: state.auto_decider.clone(),
+            auto_decider: state.auto_decider_snapshot(),
             compactor: state.compactor.clone(),
-            selector: state.selector.clone(),
+            selector: state.selector_snapshot(),
             observability: state.observability.clone(),
             execution_store: state.execution_store.clone(),
             delegator: state.delegator(),
@@ -1821,8 +1852,25 @@ pub fn build_companions(handles: &CompanionHandles, config: &Config, stack: &mut
 
 /// Convenience: build companions using the handles on a live `AppState`. Used
 /// by a settings Apply and by tests that install companions onto a running
-/// state; boot uses [`build_companions`] directly (no `AppState` yet).
-pub fn build_companions_for_state(state: &AppState, config: &Config, stack: &mut ProviderStack) {
+/// state; boot calls it too (with its own config and router once `AppState`
+/// exists) so there is one engine-building path.
+///
+/// `auto_decider` and `selector` are deliberately **not** read from the state
+/// here: they are derived from `RouterConfig`'s `min_confidence` and wrap the
+/// router on `stack`, so reusing the boot handles after an Apply would leave
+/// `Auto` approvals and model selection on the old thresholds. Both are rebuilt
+/// from the passed router config, installed on the state, and only then handed
+/// to the engine builder. The gate, compactor, store and exporter still come
+/// from `CompanionHandles::from_state` — those must survive the swap unchanged.
+pub fn build_companions_for_state(
+    state: &AppState,
+    config: &Config,
+    router_config: &RouterConfig,
+    stack: &mut ProviderStack,
+) {
+    let auto_decider = build_auto_decider(router_config, stack.router.as_ref());
+    let selector = build_model_selector(router_config, stack.router.as_ref());
+    state.replace_routing_companions(auto_decider, selector);
     build_companions(&CompanionHandles::from_state(state), config, stack);
 }
 

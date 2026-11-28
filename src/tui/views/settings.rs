@@ -101,8 +101,11 @@ impl Settings {
     /// Validate the three fields and build the `Config` an Apply installs.
     ///
     /// Reads the current environment for the fields this dialog does not edit,
-    /// so port, URLs, embedding and router tuning survive a hot swap. Errors
-    /// name the field and carry no key material.
+    /// so port, URLs, embedding and router tuning survive a hot swap. This also
+    /// means an operator's external change to the admin token or `ROUTER_*`
+    /// values is picked up by the Apply and rotated on the live state (the old
+    /// token stops working immediately) — the dialog itself never shows it.
+    /// Errors name the field and carry no key material.
     pub fn validated_config(&self) -> Result<Config, String> {
         let mut config = Config::from_env().map_err(|err| err.to_string())?;
         let provider = self.provider_kind();

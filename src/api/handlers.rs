@@ -89,12 +89,14 @@ pub struct AppState {
     /// companions but must not drop pending decisions. A dropped request leaves
     /// its pending in the gate until timeout (Fase 7 seeds a background reaper).
     pub approval_gate: Arc<ApprovalGate>,
-    /// Optional automatic-approval decider, built at boot from the same
-    /// `DecisionRouter` that serves agent routing when routing is enabled. Like
-    /// `approval_gate`, it lives outside the hot-swapped `ProviderStack`, so a
-    /// settings Apply cannot drop it. `None` means every `Auto` tool keeps
-    /// asking a human (the pre-Fase-6 behaviour).
-    pub auto_decider: Option<Arc<dyn AutoDecider>>,
+    /// Optional automatic-approval decider, built from the same `DecisionRouter`
+    /// that serves agent routing when routing is enabled. It lives outside the
+    /// hot-swapped `ProviderStack`, like the gate, but unlike the gate it is
+    /// **config-derived**: `min_confidence` comes from `RouterConfig`, so a
+    /// settings Apply rebuilds it behind this lock from the applied router and
+    /// installs it in the new engine. Readers take a snapshot and drop the guard
+    /// before any `.await`. `None` means every `Auto` tool keeps asking a human.
+    pub auto_decider: RwLock<Option<Arc<dyn AutoDecider>>>,
     /// Context-compaction strategy used by the assembler on every agent turn.
     /// Boot installs `SummarizingCompactor` with the selected provider's
     /// summarizer, or `NoopCompactor` when no summarizer is usable (never the
@@ -102,11 +104,13 @@ pub struct AppState {
     /// It lives outside the hot-swapped stack so a settings Apply rebuilds the
     /// engine with the same strategy.
     pub compactor: Arc<dyn ContextCompactor>,
-    /// Best-effort model selector built at boot from the same decision router
-    /// agent routing uses (or `CurrentModelSelector` when routing is off). Like
-    /// the compactor, it lives outside the hot-swapped stack so a settings Apply
-    /// rebuilds the engine with the same selector.
-    pub selector: Arc<dyn ModelSelector>,
+    /// Best-effort model selector built from the same decision router agent
+    /// routing uses (or `CurrentModelSelector` when routing is off). It lives
+    /// outside the hot-swapped stack but is config-derived like the decider: a
+    /// settings Apply rebuilds it from the applied router and installs it in the
+    /// new engine. Behind a lock so readers can snapshot it without holding a
+    /// guard across an `.await`.
+    pub selector: RwLock<Arc<dyn ModelSelector>>,
     /// Durable execution store. Built once at boot from the history DB path and
     /// deliberately NOT part of the hot-swapped `ProviderStack`: a TUI Apply
     /// rebuilds the engine but must not swap out the record of in-flight turns.
@@ -187,6 +191,52 @@ impl AppState {
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             *guard = router;
+        }
+    }
+
+    /// Clone the current `Auto` decider guard-free. The guard is dropped before
+    /// returning, so an in-flight decision keeps its `Arc` alive even if an
+    /// Apply swaps the handle mid-flight.
+    pub fn auto_decider_snapshot(&self) -> Option<Arc<dyn AutoDecider>> {
+        self.auto_decider
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Clone the current complexity selector guard-free, with the same
+    /// snapshot discipline as [`Self::auto_decider_snapshot`].
+    pub fn selector_snapshot(&self) -> Arc<dyn ModelSelector> {
+        Arc::clone(
+            &*self
+                .selector
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    /// Rotate the config-derived companions together with a settings Apply.
+    /// Called by the companion rebuild **before** the new engine is installed,
+    /// so the engine that lands with the new stack holds exactly these handles.
+    /// Deliberately synchronous: two short critical sections, no `.await` inside.
+    pub fn replace_routing_companions(
+        &self,
+        auto_decider: Option<Arc<dyn AutoDecider>>,
+        selector: Arc<dyn ModelSelector>,
+    ) {
+        {
+            let mut guard = self
+                .auto_decider
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = auto_decider;
+        }
+        {
+            let mut guard = self
+                .selector
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = selector;
         }
     }
 
