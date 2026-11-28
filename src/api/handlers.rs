@@ -45,11 +45,12 @@ use crate::ports::compaction::ContextCompactor;
 use crate::ports::history::ConversationStore;
 
 pub struct AppState {
-    /// Boot configuration — the single source of truth for the admin token,
-    /// parking/grace/reaper timings and OTLP settings. Kept on the state handle
-    /// so the middleware and chat handler do not re-read the environment per
-    /// request, while the hot-swapped `ProviderStack` stays separate. Behind a
-    /// `RwLock` so a settings Apply can rotate it in place; every read takes a
+    /// Live configuration — the single source of truth for the admin token,
+    /// parking/grace/reaper timings and OTLP settings. Installed at boot and
+    /// rotatable in place by a settings Apply (which re-reads the environment
+    /// for fields the dialog does not edit). Kept on the state handle so the
+    /// middleware and chat handler do not re-read the environment per request,
+    /// while the hot-swapped `ProviderStack` stays separate. Every read takes a
     /// snapshot before any `.await`, so no guard is held across one.
     pub config: RwLock<Config>,
     /// The provider-dependent services, behind an `RwLock` so a new provider can
