@@ -566,7 +566,7 @@ async fn world_with_verifier(
     // installs a Weak delegator, which makes Arc::get_mut unavailable for
     // swapping in the test verifier.
     let state = Arc::new(AppState {
-        config: llama_r::config::Config::default(),
+        config: RwLock::new(llama_r::config::Config::default()),
         services: Arc::new(TokioRwLock::new(Arc::new(stack))),
         agent_registry: registry,
         skill_manager: Arc::new(SkillManager::new()),
@@ -580,7 +580,7 @@ async fn world_with_verifier(
         known_mcp_servers: RwLock::new(Vec::new()),
         mcp_registry: Arc::new(StaticMcpRegistry::new()),
         history_store: None,
-        router_config: Arc::new(RouterConfig::default()),
+        router_config: RwLock::new(Arc::new(RouterConfig::default())),
         router_healthy: AtomicBool::new(false),
         approval_gate: Arc::new(ApprovalGate::default()),
         auto_decider: None,

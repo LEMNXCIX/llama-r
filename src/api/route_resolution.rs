@@ -189,7 +189,11 @@ pub async fn resolve_selection_with(
     let Some(project_id) = selection.project_id else {
         return Ok(ResolvedSelection::from_selection(&selection));
     };
-    if !state.router_config.enabled {
+    // Snapshot once, before the `.await` below: the guard is never held across
+    // a decision, and a settings Apply mid-flight cannot make the `enabled`
+    // gate disagree with the `exclude` list used for this request.
+    let config = state.router_config_snapshot();
+    if !config.enabled {
         return Ok(ResolvedSelection::from_selection(&selection));
     }
     // The Arc leaves the lock before the `.await`: a guard held across the
@@ -200,7 +204,6 @@ pub async fn resolve_selection_with(
         return Ok(ResolvedSelection::from_selection(&selection));
     };
 
-    let config = &state.router_config;
     // Candidates come from the registry dispatch resolves against; the
     // `registry` parameter is the *re-check* — the second read of a lock
     // that reload can have swapped between the two, which is precisely the

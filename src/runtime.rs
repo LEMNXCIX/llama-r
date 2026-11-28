@@ -335,7 +335,7 @@ pub fn build_app_state_with_gate(
     let exporter = crate::adapters::telemetry::exporter_from_config(&config);
 
     let state = Arc::new(AppState {
-        config,
+        config: RwLock::new(config),
         services: Arc::new(TokioRwLock::new(Arc::new(stack))),
         agent_registry: agent_registry.clone(),
         skill_manager,
@@ -349,7 +349,7 @@ pub fn build_app_state_with_gate(
         known_mcp_servers: RwLock::new(known_mcp_servers),
         mcp_registry,
         history_store,
-        router_config: Arc::new(router_config),
+        router_config: RwLock::new(Arc::new(router_config)),
         router_healthy: AtomicBool::new(false),
         approval_gate,
         auto_decider,
@@ -373,8 +373,11 @@ pub fn build_app_state_with_gate(
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
-    let cors =
-        crate::net::cors_layer(&state.config.cors_origins).expect("validated at config load");
+    // CORS is built once at boot and is NOT rotated by a settings Apply: the
+    // layer is installed on the listener, and rebuilding the router in live
+    // would change the listener itself. Changing CORS_ORIGINS needs a restart.
+    let cors = crate::net::cors_layer(&state.config_snapshot().cors_origins)
+        .expect("validated at config load");
 
     // Public surface: chat, webhooks, health, models, MCP, docs and the
     // skill listing endpoint. None of these is admin-gated.
@@ -747,18 +750,19 @@ pub async fn build_runtime(logs: Arc<Mutex<VecDeque<String>>>) -> Result<Runtime
     // the first request, not after the first routed chat. Non-fatal either
     // way: a router down at boot degrades the service, it does not stop it —
     // the same posture `startup_plan` takes for the provider.
-    if state.router_config.enabled {
-        let url = state.router_config.url.clone();
-        let timeout_ms = state.router_config.timeout_ms;
+    let router_config = state.router_config_snapshot();
+    if router_config.enabled {
+        let url = router_config.url.clone();
+        let timeout_ms = router_config.timeout_ms;
         let healthy = tokio::task::spawn_blocking(move || probe_router_origin(&url, timeout_ms))
             .await
             .unwrap_or(false);
         state.record_router_health(healthy);
         if healthy {
-            tracing::info!(url = %state.router_config.url, "Decision router reachable at startup");
+            tracing::info!(url = %router_config.url, "Decision router reachable at startup");
         } else {
             tracing::warn!(
-                url = %state.router_config.url,
+                url = %router_config.url,
                 "Decision router unreachable at startup; /api/health reports degraded until it answers"
             );
         }

@@ -63,7 +63,7 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> 
     state.observability.record_http_request();
     let services = state.services_snapshot().await;
     let provider_healthy = services.provider.health_check().await.is_ok();
-    let router_config = state.router_config.clone();
+    let router_config = state.router_config_snapshot();
     let router_healthy = state.router_healthy.load(Ordering::SeqCst);
     let has_engine = services.agent_runtime.is_some();
     let provider = ProviderHealth {
@@ -202,7 +202,7 @@ mod tests {
         let skill_manager = Arc::new(SkillManager::new());
         let stack = ProviderStack::new(Arc::new(HealthyProvider), "fallback-model");
         let state = Arc::new(AppState {
-            config: crate::config::Config::default(),
+            config: RwLock::new(crate::config::Config::default()),
             services: Arc::new(TokioRwLock::new(Arc::new(stack))),
             agent_registry: Arc::new(AgentRegistry::new()),
             context_enricher: Mutex::new(Arc::new(ContextEnricher::new(
@@ -222,7 +222,7 @@ mod tests {
             known_mcp_servers: RwLock::new(Vec::new()),
             mcp_registry: Arc::new(StaticMcpRegistry::new()),
             history_store: None,
-            router_config: Arc::new(router_config),
+            router_config: RwLock::new(Arc::new(router_config)),
             router_healthy: AtomicBool::new(router_healthy),
             approval_gate: Arc::new(crate::services::approval::ApprovalGate::default()),
             auto_decider: None,

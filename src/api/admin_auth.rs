@@ -39,7 +39,8 @@ pub async fn require_admin(
     next: Next,
 ) -> Response {
     let presented = headers.get(ADMIN_TOKEN_HEADER);
-    let accepted = match (state.config.admin_token.as_deref(), presented) {
+    let config = state.config_snapshot();
+    let accepted = match (config.admin_token.as_deref(), presented) {
         (Some(expected), Some(actual)) => constant_time_eq(expected.as_bytes(), actual.as_bytes()),
         _ => false,
     };

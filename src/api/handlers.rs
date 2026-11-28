@@ -48,8 +48,10 @@ pub struct AppState {
     /// Boot configuration — the single source of truth for the admin token,
     /// parking/grace/reaper timings and OTLP settings. Kept on the state handle
     /// so the middleware and chat handler do not re-read the environment per
-    /// request, while the hot-swapped `ProviderStack` stays separate.
-    pub config: Config,
+    /// request, while the hot-swapped `ProviderStack` stays separate. Behind a
+    /// `RwLock` so a settings Apply can rotate it in place; every read takes a
+    /// snapshot before any `.await`, so no guard is held across one.
+    pub config: RwLock<Config>,
     /// The provider-dependent services, behind an `RwLock` so a new provider can
     /// be installed in the running process without rebuilding `AppState`. Every
     /// read clones the inner `Arc` before any `.await`; a snapshot taken before a
@@ -75,8 +77,10 @@ pub struct AppState {
     pub mcp_registry: Arc<dyn McpServerRegistry>,
     /// Conversation history store. None when feature is off or uninitialized.
     pub history_store: Option<Arc<dyn ConversationStore>>,
-    /// Router configuration loaded at boot (env, then `router.toml`).
-    pub router_config: Arc<RouterConfig>,
+    /// Router configuration loaded at boot (env, then `router.toml`), rotatable
+    /// by a settings Apply together with the provider stack. Readers clone the
+    /// inner `Arc` and drop the guard before any `.await`.
+    pub router_config: RwLock<Arc<RouterConfig>>,
     /// Last known router reachability, set by the ladder. Deliberately not a live
     /// probe: `health()` already probes the provider on every call.
     pub router_healthy: AtomicBool,
@@ -135,6 +139,55 @@ impl AppState {
     pub async fn services_snapshot(&self) -> Arc<ProviderStack> {
         let guard = self.services.read().await;
         Arc::clone(&*guard)
+    }
+
+    /// Clone the current `Config`. The read guard is dropped inside this
+    /// function, so the caller can `.await` with no lock held — the same
+    /// discipline as [`Self::services_snapshot`] and
+    /// [`Self::context_enricher_snapshot`]. Never hand out a reference into
+    /// the lock: a caller must own the value it might use after an `.await`.
+    pub fn config_snapshot(&self) -> Config {
+        let guard = self
+            .config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.clone()
+    }
+
+    /// Clone the current `RouterConfig` handle. The guard is released before
+    /// returning, so a reader keeps the old thresholds alive for the length of
+    /// a decision even if an Apply swaps them mid-flight.
+    pub fn router_config_snapshot(&self) -> Arc<RouterConfig> {
+        let guard = self
+            .router_config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(&*guard)
+    }
+
+    /// Rotate the config and router config together, as one settings Apply.
+    /// Deliberately synchronous: each write is a short critical section with
+    /// no `.await` inside, so a guard can never be held across one and the
+    /// executor is never blocked by a slow caller. The config is installed
+    /// first and the router second; both are complete when this returns. A
+    /// single snapshot is always one whole value — a caller reading both
+    /// around a concurrent Apply may briefly see the new config with the old
+    /// router, so it must not assume the pair was swapped atomically.
+    pub fn apply_config(&self, config: Config, router: Arc<RouterConfig>) {
+        {
+            let mut guard = self
+                .config
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = config;
+        }
+        {
+            let mut guard = self
+                .router_config
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = router;
+        }
     }
 
     /// Install the boot-built delegator. Called exactly once, right after the
@@ -338,7 +391,7 @@ pub async fn chat(
             });
 
             match tokio::time::timeout(
-                std::time::Duration::from_millis(state.config.park_grace_ms),
+                std::time::Duration::from_millis(state.config_snapshot().park_grace_ms),
                 done_rx,
             )
             .await

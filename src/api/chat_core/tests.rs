@@ -278,7 +278,7 @@ fn test_state_inner(
     // No test here consults the router; the routing ladder is injected into the
     // stack by the tests that do.
     let state = Arc::new(AppState {
-        config: crate::config::Config::default(),
+        config: RwLock::new(crate::config::Config::default()),
         services: Arc::new(TokioRwLock::new(Arc::new(stack))),
         agent_registry,
         skill_manager,
@@ -292,7 +292,7 @@ fn test_state_inner(
         known_mcp_servers: RwLock::new(Vec::new()),
         mcp_registry: Arc::new(StaticMcpRegistry::new()),
         history_store: None,
-        router_config: Arc::new(RouterConfig::default()),
+        router_config: RwLock::new(Arc::new(RouterConfig::default())),
         router_healthy: AtomicBool::new(false),
         approval_gate: Arc::new(crate::services::approval::ApprovalGate::default()),
         auto_decider: None,

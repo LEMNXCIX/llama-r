@@ -538,7 +538,7 @@ fn test_state(
         selector: Arc::new(llama_r::adapters::context::CurrentModelSelector),
     }));
     Arc::new(AppState {
-        config: llama_r::config::Config::default(),
+        config: RwLock::new(llama_r::config::Config::default()),
         services: Arc::new(TokioRwLock::new(Arc::new(stack))),
         agent_registry: registry,
         skill_manager,
@@ -552,7 +552,7 @@ fn test_state(
         known_mcp_servers: RwLock::new(Vec::new()),
         mcp_registry: Arc::new(StaticMcpRegistry::new()),
         history_store: None,
-        router_config: Arc::new(RouterConfig::default()),
+        router_config: RwLock::new(Arc::new(RouterConfig::default())),
         router_healthy: AtomicBool::new(false),
         approval_gate: Arc::new(ApprovalGate::default()),
         auto_decider: None,

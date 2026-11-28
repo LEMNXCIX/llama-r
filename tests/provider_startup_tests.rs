@@ -567,7 +567,7 @@ async fn enabling_routing_installs_the_default_decision_router_for_direct_provid
     let stack = build_provider_stack(&config(ProviderKind::Anthropic)).expect("stack");
     assert!(stack.router.is_none());
     let state = state_for(stack);
-    assert!(state.router_config.enabled);
+    assert!(state.router_config_snapshot().enabled);
     let services = state.services_snapshot().await;
     assert!(
         services.router.is_some(),

@@ -172,7 +172,11 @@ pub async fn route_preview(
     // The same gates `resolve_selection` passes, in the same order — a
     // preview of routing that is switched off previews nothing. Both are
     // `Unavailable`: a deliberately disabled feature is not a server fault.
-    if !state.router_config.enabled {
+    // Snapshot before the `.await` below so the gate and the exclusion list
+    // below describe the same router configuration even if an Apply lands
+    // between them. No guard is held across the decision.
+    let config = state.router_config_snapshot();
+    if !config.enabled {
         return Err(AppError::Unavailable(
             "routing is disabled (ROUTER_ENABLED=false)".into(),
         ));
@@ -186,7 +190,6 @@ pub async fn route_preview(
         .clone()
         .ok_or_else(|| AppError::Unavailable("no decision router is installed".into()))?;
 
-    let config = &state.router_config;
     let candidates = build_candidates(&state.agent_registry, &body.project_id, &config.exclude);
     if candidates.is_empty() {
         // Nothing to choose between means nothing to preview. The chat path
