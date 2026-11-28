@@ -35,7 +35,7 @@ use crate::api::webhook_api::webhook;
 use crate::config::{Config, ProviderKind, OPENROUTER_BASE_URL};
 use crate::context::analyzer::ContextEnricher;
 use crate::context::store::ContextStore;
-use crate::core::hot_reload::HotReloader;
+use crate::core::hot_reload::{HotReloader, McpIdsFn, McpReloadFn};
 use crate::domain::execution::ExecutionStatus;
 use crate::error::AppError;
 use crate::optimizer::metrics::TokenMetrics;
@@ -75,6 +75,7 @@ use axum::{
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use tokio::sync::watch;
@@ -518,41 +519,6 @@ pub async fn build_runtime(logs: Arc<Mutex<VecDeque<String>>>) -> Result<Runtime
     }
 
     let base_dir = crate::core::paths::get_base_dir();
-    let mcp_reload: Arc<dyn Fn() + Send + Sync> = {
-        let reload_registry = mcp_registry_inner.clone();
-        let mcp_servers_dir = base_dir.join("mcp-servers");
-        Arc::new(move || {
-            if !mcp_servers_dir.exists() {
-                return;
-            }
-            let mut configs = Vec::new();
-            if let Ok(entries) = fs::read_dir(&mcp_servers_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|e| e.to_str()) != Some("toml") {
-                        continue;
-                    }
-                    if let Ok(content) = fs::read_to_string(&path) {
-                        if let Ok(cfg) = toml::from_str::<McpServerConfig>(&content) {
-                            if cfg.enabled {
-                                configs.push(cfg);
-                            }
-                        }
-                    }
-                }
-            }
-            if let Err(err) = reload_registry.reload_from_configs(&configs) {
-                tracing::error!(error = %err, "Failed to reload MCP server configs");
-            } else {
-                tracing::info!(count = configs.len(), "MCP server configs reloaded");
-            }
-        })
-    };
-    let reloader = HotReloader::new(agent_registry.clone(), known_mcp_servers.clone())
-        .with_mcp_reload(mcp_reload);
-    if let Err(err) = reloader.watch(&base_dir) {
-        tracing::error!(path = %base_dir.display(), error = %err, "Failed to watch base folder; hot reload disabled");
-    }
 
     let skill_manager = Arc::new(SkillManager::new());
     skill_manager.scan_and_load();
@@ -757,6 +723,27 @@ pub async fn build_runtime(logs: Arc<Mutex<VecDeque<String>>>) -> Result<Runtime
     let boot_router_config = state.router_config_snapshot();
     build_companions_for_state(&state, &config, &boot_router_config, &mut stack);
     state.replace_services(stack).await;
+
+    // Hot reload starts only now, once `AppState` exists and owns the live MCP
+    // ID list. The MCP callback re-reads the manifests and publishes the IDs
+    // on that state; the reloader resolves them through a closure over the
+    // same `Arc`, so a reload after a config change uses the new IDs rather
+    // than the list captured at boot. Starting earlier would have no state to
+    // publish to and could reload agents before the stack is installed.
+    let mcp_reload = mcp_reload_callback(
+        mcp_registry_inner.clone(),
+        base_dir.join("mcp-servers"),
+        state.clone(),
+    );
+    let live_mcp_ids = {
+        let state = state.clone();
+        Arc::new(move || state.mcp_server_ids()) as McpIdsFn
+    };
+    let reloader =
+        HotReloader::new(agent_registry.clone(), live_mcp_ids).with_mcp_reload(mcp_reload);
+    if let Err(err) = reloader.watch(&base_dir) {
+        tracing::error!(path = %base_dir.display(), error = %err, "Failed to watch base folder; hot reload disabled");
+    }
 
     // Approval reaper (Task 3): resume turns parked on a decision a human made
     // while this process was down. The first pass runs BEFORE boot recovery
@@ -1892,15 +1879,14 @@ pub fn install_state_enricher(state: &AppState, config: &Config, stack: &Provide
     state.replace_context_enricher(enricher);
 }
 
-/// Load MCP server configs from the `mcp-servers/` directory.
-/// Returns (server_ids, configs) for enabled servers.
-fn load_mcp_server_configs() -> (Vec<String>, Vec<McpServerConfig>) {
-    let dir = crate::core::paths::get_base_dir().join("mcp-servers");
+/// Read enabled MCP manifests from `dir`. Shared by boot and the hot-reload
+/// callback so the two paths cannot disagree about what a config file means.
+fn read_mcp_configs(dir: &Path) -> Vec<McpServerConfig> {
     if !dir.exists() {
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     }
     let mut configs = Vec::new();
-    if let Ok(entries) = fs::read_dir(&dir) {
+    if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("toml") {
@@ -1920,10 +1906,48 @@ fn load_mcp_server_configs() -> (Vec<String>, Vec<McpServerConfig>) {
             }
         }
     }
+    configs
+}
+
+/// Load MCP server configs from the boot base directory. Returns
+/// `(server_ids, configs)` for enabled servers.
+fn load_mcp_server_configs() -> (Vec<String>, Vec<McpServerConfig>) {
+    let dir = crate::core::paths::get_base_dir().join("mcp-servers");
+    let configs = read_mcp_configs(&dir);
 
     let ids: Vec<String> = configs.iter().map(|c| c.id.clone()).collect();
     tracing::info!(count = configs.len(), server_ids = ?ids, "Loaded MCP server configs");
     (ids, configs)
+}
+
+/// The watch callback's whole job: re-read the MCP connections, then publish
+/// their IDs on the live state before agents are reloaded. Extracted so the
+/// wiring is testable without booting the server.
+///
+/// Publication is deliberately fail-closed: if the connections could not be
+/// rebuilt, the previously known IDs stay on `AppState` rather than sending
+/// agents after servers that are not registered.
+pub fn reload_mcp_configs_for_state(registry: &StaticMcpRegistry, dir: &Path, state: &AppState) {
+    let configs = read_mcp_configs(dir);
+    if let Err(err) = registry.reload_from_configs(&configs) {
+        tracing::error!(error = %err, "Failed to reload MCP server configs");
+        return;
+    }
+
+    let ids: Vec<String> = configs.iter().map(|c| c.id.clone()).collect();
+    state.set_mcp_server_ids(ids.clone());
+    tracing::info!(count = ids.len(), server_ids = ?ids, "MCP server configs reloaded");
+}
+
+/// The callback the watcher receives. Keeping its construction here (rather
+/// than inline in `build_runtime`) lets a test invoke the very callback that
+/// production installs and observe the IDs it publishes on `AppState`.
+pub fn mcp_reload_callback(
+    registry: Arc<StaticMcpRegistry>,
+    dir: PathBuf,
+    state: Arc<AppState>,
+) -> McpReloadFn {
+    Arc::new(move || reload_mcp_configs_for_state(&registry, &dir, &state))
 }
 
 pub fn start_grpc_server(runtime: &Runtime) -> tokio::task::JoinHandle<()> {
