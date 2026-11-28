@@ -507,7 +507,7 @@ async fn with_the_router_disabled_a_project_request_is_exactly_as_it_was() {
 /// the wrong reason: `build_app_state` withholds the router when
 /// `ROUTER_ENABLED` is absent, so the *second* gate (no router installed)
 /// catches the request even if the `enabled` check is deleted. Here the router
-/// IS installed, so only `!state.router_config.enabled` stands between the
+/// IS installed, so only `!state.router_config_snapshot().enabled` stands between the
 /// fake and a decision. Delete that gate and this test fails; the older one
 /// does not.
 #[tokio::test]
@@ -519,7 +519,7 @@ async fn an_installed_router_is_never_consulted_while_routing_is_disabled() {
     let fake = FakeRouter::returning(choice_for("fudi::ops"));
     install_router(&state, Some(Arc::new(fake.with_call_counter()))).await;
     assert!(
-        !state.router_config.enabled,
+        !state.router_config_snapshot().enabled,
         "the fixture must be in the disabled configuration for this to test anything"
     );
 

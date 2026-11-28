@@ -1430,6 +1430,26 @@ impl ApplyEnvGuard {
         "RAG_ENABLED",
         "HISTORY_RETENTION_DAYS",
         "LLAMA_R_DIR",
+        // `save_to_env` writes every one of these into the process env, and a
+        // settings Apply also re-reads the admin/routing values from it. Clearing
+        // them here (and restoring on drop) keeps an Apply test from leaking a
+        // token or a router switch into the next test in this process.
+        "ADMIN_TOKEN",
+        "APPROVAL_PARK",
+        "APPROVAL_TIMEOUT_SECS",
+        "PARK_GRACE_MS",
+        "REAPER_INTERVAL_SECS",
+        "OTEL_ENABLED",
+        "OTEL_ENDPOINT",
+        "OTEL_SERVICE_NAME",
+        "HTTP_TIMEOUT_MS",
+        "CORS_ORIGINS",
+        "ROUTER_ENABLED",
+        "ROUTER_URL",
+        "ROUTER_MODEL",
+        "ROUTER_TIMEOUT_MS",
+        "MIN_CONFIDENCE",
+        "MIN_SPECIALIZED",
     ];
 
     fn fresh() -> Self {
@@ -1585,7 +1605,7 @@ fn the_settings_dialog_owns_the_footer_while_it_is_up() {
 #[tokio::test]
 async fn apply_rebuilds_companions_from_the_new_stack() {
     use crate::adapters::rig_engine::EngineTargetKind;
-    use crate::runtime::{build_companions_for_state, build_provider_stack};
+    use crate::runtime::{build_companions_for_state, build_provider_stack, load_router_config};
 
     let _guard = crate::core::paths::lock_env_for_tests();
     let _env = ApplyEnvGuard::fresh();
@@ -1607,8 +1627,10 @@ async fn apply_rebuilds_companions_from_the_new_stack() {
         openai_base_url: None,
         ..Config::default()
     };
-    let mut stack = build_provider_stack(&cfg).expect("ollama stack with embeddings");
-    build_companions_for_state(&app.state, &cfg, &mut stack);
+    let router_config = load_router_config();
+    let mut stack =
+        build_provider_stack(&cfg, &router_config).expect("ollama stack with embeddings");
+    build_companions_for_state(&app.state, &cfg, &router_config, &mut stack);
     app.state.replace_services(stack).await;
 
     let before = app.state.services_snapshot().await;
@@ -1656,4 +1678,183 @@ async fn apply_rebuilds_companions_from_the_new_stack() {
     assert_eq!(std::env::var("PROVIDER").unwrap(), "openrouter");
     assert_eq!(std::env::var("DEFAULT_MODEL").unwrap(), "new-model");
     assert_eq!(std::env::var("OPENROUTER_API_KEY").unwrap(), "sk-test-key");
+}
+
+/// Drive the real admin middleware with a router built BEFORE the swap. The
+/// middleware reads `AppState::config_snapshot()` per request, so the very same
+/// router must start refusing the old token and accepting the new one after an
+/// Apply — a restart (or a rebuilt listener) would hide the split-brain bug.
+async fn admin_agents_request(
+    router: &axum::Router,
+    token: &str,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/agents")
+                .header("x-admin-token", token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, body)
+}
+
+#[tokio::test]
+async fn apply_rotates_the_admin_token_in_the_live_middleware() {
+    let _guard = crate::core::paths::lock_env_for_tests();
+    let _env = ApplyEnvGuard::fresh();
+    std::env::set_var("ADMIN_TOKEN", "old-token");
+    let mut app = app_on_dashboard();
+    let router = crate::runtime::build_router(app.state.clone());
+
+    let (status, _) = admin_agents_request(&router, "old-token").await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let (status, _) = admin_agents_request(&router, "new-token").await;
+    assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
+
+    // The settings dialog cannot edit the token: `validated_config` re-reads the
+    // environment (an operator's external `.env` edit), `save_to_env` persists it
+    // and `finish_apply` installs it on the live state.
+    std::env::set_var("ADMIN_TOKEN", "new-token");
+    app.settings = Some(Settings::new(ProviderKind::Ollama, "", "applied-model"));
+    let config = app.settings.as_ref().unwrap().validated_config().unwrap();
+    assert_eq!(config.admin_token.as_deref(), Some("new-token"));
+    TuiApp::finish_apply(&app.state, config).await.unwrap();
+
+    let (status, _) = admin_agents_request(&router, "old-token").await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::UNAUTHORIZED,
+        "the old token must stop working the moment Apply lands"
+    );
+    let (status, body) = admin_agents_request(&router, "new-token").await;
+    assert_eq!(status, axum::http::StatusCode::OK, "body: {body}");
+}
+
+/// An Apply must leave the whole state coherent with what it installed: config
+/// and router thresholds rotate together, a router is actually attached on the
+/// llama.cpp path (Ollama), and the `Auto` decider / complexity selector are
+/// rebuilt from the new router instead of being carried over from boot.
+#[tokio::test]
+async fn apply_installs_config_router_and_rebuilt_routing_companions() {
+    let _guard = crate::core::paths::lock_env_for_tests();
+    let _env = ApplyEnvGuard::fresh();
+    let mut app = app_on_dashboard(); // boot: routing off
+    let old_decider = app.state.auto_decider_snapshot();
+    let old_selector = app.state.selector_snapshot();
+    assert!(old_decider.is_none(), "the boot state must start inert");
+
+    // An external routing edit, picked up by the Apply's config re-read.
+    std::env::set_var("ROUTER_ENABLED", "true");
+    std::env::set_var("ROUTER_URL", "http://127.0.0.1:19999");
+    std::env::set_var("MIN_CONFIDENCE", "0.75");
+    app.settings = Some(Settings::new(ProviderKind::Ollama, "", "applied-model"));
+    let config = app.settings.as_ref().unwrap().validated_config().unwrap();
+    TuiApp::finish_apply(&app.state, config.clone())
+        .await
+        .unwrap();
+
+    let snapshot = app.state.config_snapshot();
+    assert_eq!(snapshot.provider, ProviderKind::Ollama);
+    assert_eq!(snapshot.default_model, "applied-model");
+    assert_eq!(snapshot.admin_token, config.admin_token);
+
+    let router_config = app.state.router_config_snapshot();
+    assert!(router_config.enabled);
+    assert_eq!(router_config.url, "http://127.0.0.1:19999");
+    assert!(
+        (router_config.min_confidence - 0.75).abs() < 1e-6,
+        "thresholds must rotate with the Apply: {}",
+        router_config.min_confidence
+    );
+
+    let services = app.state.services_snapshot().await;
+    assert!(
+        services.router.is_some(),
+        "a llama.cpp provider must get a router when routing is enabled"
+    );
+    let new_decider = app.state.auto_decider_snapshot();
+    let new_selector = app.state.selector_snapshot();
+    assert!(
+        new_decider.is_some(),
+        "Auto policy needs a decider built from the applied router"
+    );
+    assert!(
+        !Arc::ptr_eq(&old_selector, &new_selector),
+        "the selector must be rebuilt, not reused from boot"
+    );
+    let engine_selector = &services
+        .agent_runtime
+        .as_ref()
+        .expect("Ollama has a Rig engine")
+        .selector;
+    assert!(
+        Arc::ptr_eq(engine_selector, &new_selector),
+        "the new engine must hold the rebuilt selector"
+    );
+}
+
+/// Health must never say "router enabled and healthy" just because an Apply
+/// flipped `ROUTER_ENABLED` on a provider with no native d1 endpoint. The shared
+/// helper attaches a `LlamaCppRouter` on that path, so `enabled` is honest and
+/// `healthy` stays at its last-known (initially false) value — degraded, not ok.
+#[tokio::test]
+async fn apply_to_ollama_with_routing_on_keeps_health_honest() {
+    let _guard = crate::core::paths::lock_env_for_tests();
+    let _env = ApplyEnvGuard::fresh();
+    let mut app = app_on_dashboard();
+
+    std::env::set_var("ROUTER_ENABLED", "true");
+    std::env::set_var("ROUTER_URL", "http://127.0.0.1:19998");
+    app.settings = Some(Settings::new(ProviderKind::Ollama, "", "applied-model"));
+    let config = app.settings.as_ref().unwrap().validated_config().unwrap();
+    TuiApp::finish_apply(&app.state, config).await.unwrap();
+
+    let services = app.state.services_snapshot().await;
+    assert!(
+        services.router.is_some(),
+        "Ollama must carry a real d1 router after the swap"
+    );
+    drop(services);
+
+    let router = crate::runtime::build_router(app.state.clone());
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request;
+    use tower::ServiceExt;
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["router"]["enabled"], serde_json::json!(true));
+    assert_eq!(
+        body["router"]["url"],
+        serde_json::json!("http://127.0.0.1:19998")
+    );
+    assert_eq!(
+        body["router"]["healthy"],
+        serde_json::json!(false),
+        "no decision has answered yet — health must not claim a healthy router"
+    );
+    assert_eq!(body["status"], serde_json::json!("degraded"));
 }

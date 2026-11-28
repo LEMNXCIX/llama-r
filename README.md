@@ -39,7 +39,7 @@ En el primer arranque, si falta `DEFAULT_MODEL`, Llama-R abre un setup interacti
 
 | Variable | Default | Descripción |
 |---|---|---|
-| `PORT` | `3000` | Puerto HTTP |
+| `PORT` | `3000` | Puerto HTTP; se enlaza al arrancar, requiere reinicio (un Apply de Settings no lo rota) |
 | `PROVIDER` | `ollama` | Provider de arranque para chat, enrutado y embeddings: `ollama` \| `openrouter` \| `opencode` \| `openai-compatible` \| `anthropic` \| `gemini`. Un agente puede sobreescribirlo con su campo `provider` |
 | `OLLAMA_URL` | `http://localhost:11434` | URL de Ollama (también fallback de embeddings preferido para providers sin endpoint propio: `opencode`, `anthropic`; si está vacía se usa `OPENAI_BASE_URL` + `OPENROUTER_API_KEY`) |
 | `OPENROUTER_API_KEY` | — | Clave Bearer de OpenRouter; se guarda en `.env` (modo `0600`), nunca en URLs/logs/health/pantalla |
@@ -60,7 +60,7 @@ En el primer arranque, si falta `DEFAULT_MODEL`, Llama-R abre un setup interacti
 | `OTEL_ENDPOINT` | `http://127.0.0.1:4318/v1/traces` | URL de trazas OTLP/HTTP, solo se lee si está activado |
 | `OTEL_SERVICE_NAME` | `llama-r` | Atributo `service.name` de cada span |
 | `HTTP_TIMEOUT_MS` | `30000` | Timeout de las peticiones HTTP salientes (provider, health). `0` se rechaza |
-| `CORS_ORIGINS` | `http://localhost,http://127.0.0.1` | Lista separada por comas de orígenes web permitidos por CORS. `*` se rechaza (usa un origen explícito); solo los listados reciben `Access-Control-Allow-Origin`. Revisar en cualquier despliegue LAN |
+| `CORS_ORIGINS` | `http://localhost,http://127.0.0.1` | Lista separada por comas de orígenes web permitidos por CORS. `*` se rechaza (usa un origen explícito); solo los listados reciben `Access-Control-Allow-Origin`. Revisar en cualquier despliegue LAN; se instala en el listener al arrancar y requiere reinicio (no lo rota un Apply) |
 | `EMBEDDING_MODEL` | `nomic-embed-text` | Modelo de embeddings de Ollama para RAG |
 | `EMBEDDING_DIMENSIONS` | `768` | Tamaño esperado del vector de embeddings |
 | `RAG_ENABLED` | `true` | Construye/usa el almacén RAG en tiempo de ejecución |
@@ -70,7 +70,7 @@ Las claves `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` y `GEMINI_API_KEY` son **nombre
 
 ### Despliegue en LAN / hardening operativo
 
-- **CORS:** para permitir un origen web añádelo a `CORS_ORIGINS` (separado por comas), p. ej. `CORS_ORIGINS=http://localhost:3000,http://192.168.1.10:3000`. El valor `*` se rechaza; solo los orígenes listados reciben `Access-Control-Allow-Origin`.
+- **CORS:** para permitir un origen web añádelo a `CORS_ORIGINS` (separado por comas), p. ej. `CORS_ORIGINS=http://localhost:3000,http://192.168.1.10:3000`. El valor `*` se rechaza; solo los orígenes listados reciben `Access-Control-Allow-Origin`. La capa se construye al arrancar: requiere reinicio, no basta un Apply de Settings.
 - **Historial de conversaciones:** los endpoints `/api/conversations*` ahora requieren `X-Admin-Token` (cambio incompatible). Ejemplo: `curl -H 'X-Admin-Token: <token>' http://host:3000/api/conversations?project_id=p&agent_id=a`. Un `GET /api/conversations` sin `project_id`/`agent_id` devuelve una página vacía (`[]`).
 - **Tamaño de cuerpo:** las peticiones HTTP tienen un límite de 2 MiB; cuerpos mayores responden `413`.
 - **Apagado:** con `--server-only`, `Ctrl-C` o `SIGTERM` drenan las peticiones en curso y salen con código 0.
@@ -79,6 +79,8 @@ Las claves `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` y `GEMINI_API_KEY` son **nombre
 ## Providers
 
 `PROVIDER` elige el upstream de **arranque** para chat, router de decisión y (donde existe) embeddings; no se mezcla por servicio. Valores: `ollama` (por defecto), `openrouter`, `opencode`, `openai-compatible`, `anthropic` y `gemini` (un valor desconocido es un error de configuración que nombra los seis). **Cada agente puede sobreescribirlo**: la precedencia es `agent.provider` > `PROVIDER` global > `ollama` (y `agent.model` > `DEFAULT_MODEL`); `agent.provider` acepta un nombre canónico o un perfil de `providers.toml`. Las credenciales viven en `.env` (modo `0600` en Unix) y nunca aparecen en URLs, logs, `/api/health` ni en la TUI. El provider se elige en el setup interactivo del primer arranque y se puede cambiar en caliente desde el modal Settings de la TUI (sobre el Dashboard): Apply persiste en `.env` y reconstruye el stack, sus companion services (motor, RAG) **y el embedder de ranking de skills del `context_enricher`** sin reiniciar (la salvedad anterior ya no aplica). El modal Settings cicla los tres providers con motor en el arranque — Ollama / OpenRouter / OpenCode; `openai-compatible`, `anthropic` y `gemini` se seleccionan por `PROVIDER`/`providers.toml`.
+
+**Rotación de configuración en vivo.** Un Apply de Settings no solo cambia el provider: vuelve a leer el entorno para los campos que el diálogo no edita y rota las instantáneas de `Config` y `RouterConfig` en `AppState` junto con el stack. Por eso un cambio externo en `ADMIN_TOKEN`, `PARK_GRACE_MS` o los valores de enrutamiento (`ROUTER_ENABLED`, `ROUTER_URL`, `ROUTER_TIMEOUT_MS`, `MIN_CONFIDENCE`, `MIN_SPECIALIZED`) se aplica sin reiniciar: el middleware admin lee la configuración actual en cada petición, así que **el token admin anterior deja de funcionar inmediatamente después de Apply**. `router.toml` se carga una sola vez para todo el Apply, de modo que el router del stack, los umbrales del estado y los companion `Auto`/selector usan la misma configuración; la salud conocida del router se reinicia porque el origen puede haber cambiado. En cambio `CORS_ORIGINS` y `PORT` **no se rotan**: la capa CORS se instala en el listener y el puerto se enlaza al arrancar, así que cambiar cualquiera de los dos requiere reiniciar.
 
 #### Perfiles `providers.toml`
 
@@ -566,7 +568,7 @@ Métricas globales de tokens ahorrados vs procesados disponibles en `/health` y 
 
 ## Hot reload
 
-El directorio base se observa con `notify`. Los cambios en `agents/`, `contextos/projects/*/agents/` y `mcp-servers/` recargan automáticamente el registro de agentes sin reiniciar el servidor.
+El directorio base se observa con `notify`. Los cambios en `agents/`, `contextos/projects/*/agents/` y `mcp-servers/` recargan automáticamente el registro de agentes sin reiniciar el servidor. El watcher agrupa las ráfagas de eventos con un **debounce de 150 ms** (`RELOAD_DEBOUNCE` en `src/core/hot_reload.rs`): tras el último cambio relevante ejecuta una sola recarga, leyendo los ids MCP vivos de `AppState` antes de recargar los agentes, y programa otra pasada si llegaron cambios mientras se recargaba. Los eventos de logs se ignoran.
 
 ## TUI
 
@@ -575,7 +577,7 @@ Terminal UI con tres vistas:
 - **Projects** — lista de proyectos, agentes, formulario de edición
 - **Agent Form** — edición inline de campos del agente
 
-Navegación con teclas: `Tab` entre paneles, `Enter` para editar.
+Navegación con teclas: `Tab` entre paneles, `Enter` para editar. El modal **Settings** sobre el Dashboard cambia provider, clave y modelo; Apply persiste en `.env` y rota también la configuración viva (token admin, gracia de aparcamiento y umbrales de enrutado), por lo que el token anterior deja de valer de inmediato. `CORS_ORIGINS` y `PORT` requieren reinicio (ver "Configuración rápida").
 
 ## Desarrollo
 

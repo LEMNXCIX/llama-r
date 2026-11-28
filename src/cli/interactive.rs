@@ -1,5 +1,5 @@
 use crate::config::{Config, ProviderKind};
-use crate::runtime::build_provider_stack;
+use crate::runtime::{build_provider_stack, load_router_config};
 use crate::services::provider_stack::ProviderStack;
 use dialoguer::{theme::ColorfulTheme, Input, Password, Select};
 use std::error::Error;
@@ -59,6 +59,10 @@ pub async fn run_interactive_setup(
 ) -> Result<(ProviderStack, String), Box<dyn Error + Send + Sync>> {
     println!("Welcome to Llama-R Interactive Setup");
 
+    // Router tuning is not one of the things setup asks about, but every probe
+    // stack and the returned stack must use the same loaded values as the app.
+    let router_config = load_router_config();
+
     // 1. Select Provider. The list is the only source of truth for what setup
     // offers; the mapping below follows the same order as `provider_choices`.
     let selection = Select::with_theme(&ColorfulTheme::default())
@@ -79,7 +83,7 @@ pub async fn run_interactive_setup(
     // 2. Check Health (with retry/edit loop). The stack is rebuilt from the
     // current values on every iteration so an "Edit" takes effect immediately.
     loop {
-        let stack = build_provider_stack(config)?;
+        let stack = build_provider_stack(config, &router_config)?;
         println!("Checking {} provider health... ", config.provider);
         match stack.provider.health_check().await {
             Ok(_) => {
@@ -112,7 +116,7 @@ pub async fn run_interactive_setup(
     // 3. Select Model. Ollama and OpenRouter expose a model list; OpenCode is a
     // one-shot text server with no discovery contract the gateway can rely on,
     // so its model id is taken as free text.
-    let stack = build_provider_stack(config)?;
+    let stack = build_provider_stack(config, &router_config)?;
     let selected_model = if config.provider == ProviderKind::OpenCode {
         Input::with_theme(&ColorfulTheme::default())
             .with_prompt("OpenCode model id")
@@ -143,7 +147,7 @@ pub async fn run_interactive_setup(
     // stack above used the pre-existing (possibly empty) model, which is fine
     // for a health check but wrong for the stack the app will actually run on.
     config.default_model = selected_model.clone();
-    let stack = build_provider_stack(config)?;
+    let stack = build_provider_stack(config, &router_config)?;
 
     Ok((stack, selected_model))
 }

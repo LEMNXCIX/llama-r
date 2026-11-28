@@ -855,7 +855,7 @@ async fn a_disabled_router_is_never_contacted_over_the_wire() {
     )
     .await;
     assert!(
-        !state.router_config.enabled,
+        !state.router_config_snapshot().enabled,
         "the config must say routing is off for this test to mean anything"
     );
     let requests_before = server.requests().len();

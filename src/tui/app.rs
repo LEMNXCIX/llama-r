@@ -1655,21 +1655,53 @@ impl TuiApp {
     /// The async half of an Apply. Builds the whole provider stack AND its
     /// companions off the UI thread, then persists it and installs it in one
     /// swap. Nothing here runs on failure: a bad build or a failed write leaves
-    /// the old stack in place. Companions are rebuilt from the NEW stack —
-    /// carrying the old Ollama engine/RAG store over left the engine pointing
-    /// at the boot-time upstream after a provider switch.
+    /// the old stack, config and companions in place. Companions are rebuilt
+    /// from the NEW stack and NEW router config — carrying the boot engine,
+    /// `Auto` decider or selector over left them pointing at the boot upstream
+    /// and thresholds after a provider/routing switch.
+    ///
+    /// `config` was produced by `Settings::validated_config`, which re-reads the
+    /// environment for every field the dialog does not edit. An operator's
+    /// external change to the admin token, park grace or routing vars is thus
+    /// picked up here and re-persisted by step 2 rather than silently lost.
     async fn finish_apply(state: &AppState, config: Config) -> Result<(), String> {
-        let mut stack =
-            crate::runtime::build_provider_stack(&config).map_err(|err| err.to_string())?;
-        crate::runtime::build_companions_for_state(state, &config, &mut stack);
+        // 1. Persist BEFORE building so the adapters see the values that are
+        // about to become the state's config (and so a failed write changes
+        // nothing). `save_to_env` also updates the process env in place, which
+        // is what makes the single router load below see the applied values.
         config.save_to_env().map_err(|err| err.to_string())?;
-        // chat_core's skill-ranking enricher lives on AppState, not on the
+
+        // 2. One router load for the whole Apply: the stack's router, the state's
+        // router thresholds and the companions that wrap it all come from this
+        // value, so none of them can disagree after the swap.
+        let router_config = crate::runtime::load_router_config();
+
+        // 3. Build the provider stack. The shared helper attaches a real
+        // llama.cpp d1 router on the providers with no native decision endpoint
+        // (Ollama/OpenAI-compatible/Anthropic/Gemini), so an enabled router in
+        // the state always has a router in the stack behind it.
+        let mut stack = crate::runtime::build_provider_stack(&config, &router_config)
+            .map_err(|err| err.to_string())?;
+
+        // 4. Rebuild every provider-dependent companion from the new stack and
+        // the new router config (engine, RAG, `Auto` decider, selector).
+        crate::runtime::build_companions_for_state(state, &config, &router_config, &mut stack);
+
+        // 5. chat_core's skill-ranking enricher lives on AppState, not on the
         // stack, so it must be rebuilt from the new embedder here too — boot
-        // installed it once and a swap would otherwise leave it stale. Like the
-        // services swap, this runs only after the env write succeeded, so a
-        // failed write leaves the old enricher in place as well.
+        // installed it once and a swap would otherwise leave it stale.
         crate::runtime::install_state_enricher(state, &config, &stack);
+
+        // 6. Swap the services, then the config/router last: no reader can see
+        // the new token or thresholds while the old stack is still installed.
         state.replace_services(stack).await;
+        // Deliberately NOT `.await`ed: `apply_config` is a short synchronous
+        // write to two locks with no async work inside.
+        state.apply_config(config, router_config);
+        // The last-known reachability belongs to the router that answered it.
+        // A swap may point at a different origin, so do not let `/health` claim
+        // the new router is healthy on the strength of an old decision.
+        state.record_router_health(false);
         Ok(())
     }
 }

@@ -25,6 +25,7 @@ use llama_r::ports::history::Summarizer;
 use llama_r::ports::mcp::McpServerRegistry;
 use llama_r::runtime::{
     build_app_state_with_gate, build_companions_for_state, build_provider_stack, build_summarizer,
+    load_router_config,
 };
 use llama_r::services::agent_registry::AgentRegistry;
 use llama_r::services::approval::ApprovalGate;
@@ -162,7 +163,7 @@ async fn fake_server(path: &'static str, response: Value) -> FakeServer {
 /// Builds boot state the same way boot does: the summarizer is supplied once
 /// and the compactor is installed from it on `AppState`.
 fn state_with_summarizer(config: &Config, summarizer: Arc<dyn Summarizer>) -> Arc<AppState> {
-    let stack = build_provider_stack(config).expect("provider stack");
+    let stack = build_provider_stack(config, &load_router_config()).expect("provider stack");
     build_app_state_with_gate(
         Arc::new(ApprovalGate::default()),
         stack,
@@ -309,8 +310,10 @@ async fn apply_rebuilds_the_engine_with_the_boot_compactor_handle() {
     let state = state_with_summarizer(&boot_config, summarizer);
 
     // Boot installs companions once, as the real runtime does.
-    let mut boot_stack = build_provider_stack(&boot_config).expect("boot stack");
-    build_companions_for_state(&state, &boot_config, &mut boot_stack);
+    let mut boot_stack =
+        build_provider_stack(&boot_config, &load_router_config()).expect("boot stack");
+    let router_config = load_router_config();
+    build_companions_for_state(&state, &boot_config, &router_config, &mut boot_stack);
     state.replace_services(boot_stack).await;
     let boot_runtime = state
         .services
@@ -326,8 +329,10 @@ async fn apply_rebuilds_the_engine_with_the_boot_compactor_handle() {
     let mut applied_config = config_for(ProviderKind::OpenRouter);
     applied_config.openai_base_url = Some("http://router.test/v1".into());
     applied_config.openrouter_api_key = Some("sk-never-used".into());
-    let mut applied_stack = build_provider_stack(&applied_config).expect("applied stack");
-    build_companions_for_state(&state, &applied_config, &mut applied_stack);
+    let mut applied_stack =
+        build_provider_stack(&applied_config, &load_router_config()).expect("applied stack");
+    let applied_router = load_router_config();
+    build_companions_for_state(&state, &applied_config, &applied_router, &mut applied_stack);
     let applied_runtime = applied_stack
         .agent_runtime
         .clone()

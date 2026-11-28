@@ -263,6 +263,38 @@ async fn valid_token_reaches_handler() {
     assert_eq!(body, admin_refusal());
 }
 
+/// The middleware reads `AppState::config_snapshot()` on every request, so a
+/// config rotation (the last step of a settings Apply) takes effect without a
+/// restart or a rebuilt listener: the old token is refused and the new one
+/// accepted by the very same router.
+#[tokio::test]
+async fn apply_config_rotates_the_token_for_the_live_middleware() {
+    let _guard = EnvGuard::new();
+    std::env::set_var("ADMIN_TOKEN", "old-token");
+    let (_dir, state) = test_state();
+    let router = build_router(state.clone());
+
+    let (status, _) = send(&router, "GET", "/api/agents", Some("old-token"), false, "").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let mut config = state.config_snapshot();
+    config.admin_token = Some("new-token".to_string());
+    let mut router_config = (*state.router_config_snapshot()).clone();
+    router_config.enabled = true;
+    // Sync API: no guard is held across an await by either caller.
+    state.apply_config(config, Arc::new(router_config));
+
+    let (status, _) = send(&router, "GET", "/api/agents", Some("old-token"), false, "").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, body) = send(&router, "GET", "/api/agents", Some("new-token"), false, "").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(
+        state.config_snapshot().admin_token.as_deref(),
+        Some("new-token")
+    );
+    assert!(state.router_config_snapshot().enabled);
+}
+
 #[tokio::test]
 async fn token_never_in_logs_or_response() {
     let _guard = EnvGuard::new();

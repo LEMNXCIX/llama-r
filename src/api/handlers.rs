@@ -45,11 +45,14 @@ use crate::ports::compaction::ContextCompactor;
 use crate::ports::history::ConversationStore;
 
 pub struct AppState {
-    /// Boot configuration — the single source of truth for the admin token,
-    /// parking/grace/reaper timings and OTLP settings. Kept on the state handle
-    /// so the middleware and chat handler do not re-read the environment per
-    /// request, while the hot-swapped `ProviderStack` stays separate.
-    pub config: Config,
+    /// Live configuration — the single source of truth for the admin token,
+    /// parking/grace/reaper timings and OTLP settings. Installed at boot and
+    /// rotatable in place by a settings Apply (which re-reads the environment
+    /// for fields the dialog does not edit). Kept on the state handle so the
+    /// middleware and chat handler do not re-read the environment per request,
+    /// while the hot-swapped `ProviderStack` stays separate. Every read takes a
+    /// snapshot before any `.await`, so no guard is held across one.
+    pub config: RwLock<Config>,
     /// The provider-dependent services, behind an `RwLock` so a new provider can
     /// be installed in the running process without rebuilding `AppState`. Every
     /// read clones the inner `Arc` before any `.await`; a snapshot taken before a
@@ -75,8 +78,10 @@ pub struct AppState {
     pub mcp_registry: Arc<dyn McpServerRegistry>,
     /// Conversation history store. None when feature is off or uninitialized.
     pub history_store: Option<Arc<dyn ConversationStore>>,
-    /// Router configuration loaded at boot (env, then `router.toml`).
-    pub router_config: Arc<RouterConfig>,
+    /// Router configuration loaded at boot (env, then `router.toml`), rotatable
+    /// by a settings Apply together with the provider stack. Readers clone the
+    /// inner `Arc` and drop the guard before any `.await`.
+    pub router_config: RwLock<Arc<RouterConfig>>,
     /// Last known router reachability, set by the ladder. Deliberately not a live
     /// probe: `health()` already probes the provider on every call.
     pub router_healthy: AtomicBool,
@@ -85,12 +90,14 @@ pub struct AppState {
     /// companions but must not drop pending decisions. A dropped request leaves
     /// its pending in the gate until timeout (Fase 7 seeds a background reaper).
     pub approval_gate: Arc<ApprovalGate>,
-    /// Optional automatic-approval decider, built at boot from the same
-    /// `DecisionRouter` that serves agent routing when routing is enabled. Like
-    /// `approval_gate`, it lives outside the hot-swapped `ProviderStack`, so a
-    /// settings Apply cannot drop it. `None` means every `Auto` tool keeps
-    /// asking a human (the pre-Fase-6 behaviour).
-    pub auto_decider: Option<Arc<dyn AutoDecider>>,
+    /// Optional automatic-approval decider, built from the same `DecisionRouter`
+    /// that serves agent routing when routing is enabled. It lives outside the
+    /// hot-swapped `ProviderStack`, like the gate, but unlike the gate it is
+    /// **config-derived**: `min_confidence` comes from `RouterConfig`, so a
+    /// settings Apply rebuilds it behind this lock from the applied router and
+    /// installs it in the new engine. Readers take a snapshot and drop the guard
+    /// before any `.await`. `None` means every `Auto` tool keeps asking a human.
+    pub auto_decider: RwLock<Option<Arc<dyn AutoDecider>>>,
     /// Context-compaction strategy used by the assembler on every agent turn.
     /// Boot installs `SummarizingCompactor` with the selected provider's
     /// summarizer, or `NoopCompactor` when no summarizer is usable (never the
@@ -98,11 +105,13 @@ pub struct AppState {
     /// It lives outside the hot-swapped stack so a settings Apply rebuilds the
     /// engine with the same strategy.
     pub compactor: Arc<dyn ContextCompactor>,
-    /// Best-effort model selector built at boot from the same decision router
-    /// agent routing uses (or `CurrentModelSelector` when routing is off). Like
-    /// the compactor, it lives outside the hot-swapped stack so a settings Apply
-    /// rebuilds the engine with the same selector.
-    pub selector: Arc<dyn ModelSelector>,
+    /// Best-effort model selector built from the same decision router agent
+    /// routing uses (or `CurrentModelSelector` when routing is off). It lives
+    /// outside the hot-swapped stack but is config-derived like the decider: a
+    /// settings Apply rebuilds it from the applied router and installs it in the
+    /// new engine. Behind a lock so readers can snapshot it without holding a
+    /// guard across an `.await`.
+    pub selector: RwLock<Arc<dyn ModelSelector>>,
     /// Durable execution store. Built once at boot from the history DB path and
     /// deliberately NOT part of the hot-swapped `ProviderStack`: a TUI Apply
     /// rebuilds the engine but must not swap out the record of in-flight turns.
@@ -135,6 +144,101 @@ impl AppState {
     pub async fn services_snapshot(&self) -> Arc<ProviderStack> {
         let guard = self.services.read().await;
         Arc::clone(&*guard)
+    }
+
+    /// Clone the current `Config`. The read guard is dropped inside this
+    /// function, so the caller can `.await` with no lock held — the same
+    /// discipline as [`Self::services_snapshot`] and
+    /// [`Self::context_enricher_snapshot`]. Never hand out a reference into
+    /// the lock: a caller must own the value it might use after an `.await`.
+    pub fn config_snapshot(&self) -> Config {
+        let guard = self
+            .config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.clone()
+    }
+
+    /// Clone the current `RouterConfig` handle. The guard is released before
+    /// returning, so a reader keeps the old thresholds alive for the length of
+    /// a decision even if an Apply swaps them mid-flight.
+    pub fn router_config_snapshot(&self) -> Arc<RouterConfig> {
+        let guard = self
+            .router_config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(&*guard)
+    }
+
+    /// Rotate the config and router config together, as one settings Apply.
+    /// Deliberately synchronous: each write is a short critical section with
+    /// no `.await` inside, so a guard can never be held across one and the
+    /// executor is never blocked by a slow caller. The config is installed
+    /// first and the router second; both are complete when this returns. A
+    /// single snapshot is always one whole value — a caller reading both
+    /// around a concurrent Apply may briefly see the new config with the old
+    /// router, so it must not assume the pair was swapped atomically.
+    pub fn apply_config(&self, config: Config, router: Arc<RouterConfig>) {
+        {
+            let mut guard = self
+                .config
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = config;
+        }
+        {
+            let mut guard = self
+                .router_config
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = router;
+        }
+    }
+
+    /// Clone the current `Auto` decider guard-free. The guard is dropped before
+    /// returning, so an in-flight decision keeps its `Arc` alive even if an
+    /// Apply swaps the handle mid-flight.
+    pub fn auto_decider_snapshot(&self) -> Option<Arc<dyn AutoDecider>> {
+        self.auto_decider
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Clone the current complexity selector guard-free, with the same
+    /// snapshot discipline as [`Self::auto_decider_snapshot`].
+    pub fn selector_snapshot(&self) -> Arc<dyn ModelSelector> {
+        Arc::clone(
+            &*self
+                .selector
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    /// Rotate the config-derived companions together with a settings Apply.
+    /// Called by the companion rebuild **before** the new engine is installed,
+    /// so the engine that lands with the new stack holds exactly these handles.
+    /// Deliberately synchronous: two short critical sections, no `.await` inside.
+    pub fn replace_routing_companions(
+        &self,
+        auto_decider: Option<Arc<dyn AutoDecider>>,
+        selector: Arc<dyn ModelSelector>,
+    ) {
+        {
+            let mut guard = self
+                .auto_decider
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = auto_decider;
+        }
+        {
+            let mut guard = self
+                .selector
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = selector;
+        }
     }
 
     /// Install the boot-built delegator. Called exactly once, right after the
@@ -338,7 +442,7 @@ pub async fn chat(
             });
 
             match tokio::time::timeout(
-                std::time::Duration::from_millis(state.config.park_grace_ms),
+                std::time::Duration::from_millis(state.config_snapshot().park_grace_ms),
                 done_rx,
             )
             .await

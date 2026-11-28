@@ -883,7 +883,7 @@ async fn a_gated_chat_spends_exactly_one_d1_decision() {
     )
     .await;
     assert!(
-        state.router_config.enabled,
+        state.router_config_snapshot().enabled,
         "routing must be on for this test to spend a decision at all"
     );
 

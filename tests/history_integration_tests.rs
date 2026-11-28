@@ -827,7 +827,7 @@ fn chat_world(persist_history: bool) -> ChatWorld {
     stack.agent_runtime = Some(runtime);
 
     let state = Arc::new(AppState {
-        config: llama_r::config::Config::default(),
+        config: RwLock::new(llama_r::config::Config::default()),
         services: Arc::new(TokioRwLock::new(Arc::new(stack))),
         agent_registry: registry,
         skill_manager: Arc::new(SkillManager::new()),
@@ -841,12 +841,12 @@ fn chat_world(persist_history: bool) -> ChatWorld {
         known_mcp_servers: RwLock::new(Vec::new()),
         mcp_registry: Arc::new(StaticMcpRegistry::new()),
         history_store: None,
-        router_config: Arc::new(RouterConfig::default()),
+        router_config: RwLock::new(Arc::new(RouterConfig::default())),
         router_healthy: false.into(),
         approval_gate: Arc::new(ApprovalGate::default()),
-        auto_decider: None,
+        auto_decider: RwLock::new(None),
         compactor: Arc::new(NoopCompactor),
-        selector: Arc::new(llama_r::adapters::context::CurrentModelSelector),
+        selector: RwLock::new(Arc::new(llama_r::adapters::context::CurrentModelSelector)),
         execution_store: Arc::new(NoOpExecutionStore),
         delegator: std::sync::OnceLock::new(),
         channel_verifier: Arc::new(llama_r::adapters::channel::HmacSha256Verifier),

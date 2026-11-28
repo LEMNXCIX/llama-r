@@ -35,7 +35,7 @@ use crate::api::webhook_api::webhook;
 use crate::config::{Config, ProviderKind, OPENROUTER_BASE_URL};
 use crate::context::analyzer::ContextEnricher;
 use crate::context::store::ContextStore;
-use crate::core::hot_reload::HotReloader;
+use crate::core::hot_reload::{HotReloader, McpIdsFn, McpReloadFn};
 use crate::domain::execution::ExecutionStatus;
 use crate::error::AppError;
 use crate::optimizer::metrics::TokenMetrics;
@@ -75,6 +75,7 @@ use axum::{
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use tokio::sync::watch;
@@ -123,6 +124,52 @@ pub fn build_context_enricher(
         enricher = enricher.with_embeddings(embeddings);
     }
     Arc::new(enricher)
+}
+
+/// Load `RouterConfig` once for a boot or a settings Apply. An unusable value is
+/// never fatal: warn (naming the offending variable, never a secret) and fall
+/// back to the inert defaults, exactly as both paths did before this helper
+/// existed. Sharing it means one load decides the router, its thresholds and
+/// the companions that wrap it.
+pub fn load_router_config() -> Arc<RouterConfig> {
+    match RouterConfig::load() {
+        Ok(config) => Arc::new(config),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "Invalid router configuration; falling back to defaults (routing disabled)"
+            );
+            Arc::new(RouterConfig::default())
+        }
+    }
+}
+
+/// Attach the separate llama.cpp d1 router for a provider whose own API has no
+/// decision endpoint (Ollama, OpenAI-compatible, Anthropic, Gemini). Shared by
+/// boot and by `build_provider_stack`: a settings Apply that enables routing on
+/// one of those providers must install a real router, not leave the stack with
+/// `None` while `router_config.enabled` says true (health would then advertise a
+/// router that cannot answer). A caller that already supplied a router — a
+/// native OpenRouter/OpenCode one or a test fake — keeps it untouched.
+fn attach_llama_cpp_router(
+    router: &mut Option<Arc<dyn DecisionRouter>>,
+    router_config: &RouterConfig,
+) {
+    if router.is_some() || !router_config.enabled {
+        return;
+    }
+    tracing::info!(
+        url = %router_config.url,
+        model = %router_config.model,
+        "Decision router initialized"
+    );
+    // `RouterConfig::load` already rejected an empty URL/model and a zero
+    // timeout, so a config that reaches here is a usable origin.
+    *router = Some(Arc::new(LlamaCppRouter::new(
+        router_config.url.clone(),
+        router_config.model.clone(),
+        router_config.timeout_ms,
+    )));
 }
 
 /// Build the `Auto` decider from the **same** `DecisionRouter` the routing
@@ -253,35 +300,14 @@ pub fn build_app_state_with_gate(
     // the optional `router.toml` overlay. An unusable config must not stop a
     // server that otherwise works: warn — the message names the offending
     // variable — and fall back to the inert defaults, routing off.
-    let router_config = match RouterConfig::load() {
-        Ok(config) => config,
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                "Invalid router configuration; falling back to defaults (routing disabled)"
-            );
-            RouterConfig::default()
-        }
-    };
+    let router_config = load_router_config();
     // The stack carries the decision router. Callers that already installed one
-    // (a test fake, or a future settings-driven build) keep theirs; otherwise the
-    // default Ollama-compatible router is built from the boot configuration.
-    if stack.router.is_none() {
-        stack.router = if router_config.enabled {
-            tracing::info!(
-                url = %router_config.url,
-                model = %router_config.model,
-                "Decision router initialized"
-            );
-            Some(Arc::new(LlamaCppRouter::new(
-                router_config.url.clone(),
-                router_config.model.clone(),
-                router_config.timeout_ms,
-            )))
-        } else {
-            tracing::info!("Router disabled via ROUTER_ENABLED=false");
-            None
-        };
+    // (a test fake, a native OpenRouter/OpenCode adapter, or a stack built by a
+    // settings Apply with the same router config) keep theirs; the shared helper
+    // attaches the llama.cpp d1 router only when none exists and routing is on.
+    attach_llama_cpp_router(&mut stack.router, &router_config);
+    if !router_config.enabled {
+        tracing::info!("Router disabled via ROUTER_ENABLED=false");
     }
 
     // The automatic-approval decider wraps the very router the routing ladder
@@ -335,7 +361,7 @@ pub fn build_app_state_with_gate(
     let exporter = crate::adapters::telemetry::exporter_from_config(&config);
 
     let state = Arc::new(AppState {
-        config,
+        config: RwLock::new(config),
         services: Arc::new(TokioRwLock::new(Arc::new(stack))),
         agent_registry: agent_registry.clone(),
         skill_manager,
@@ -349,12 +375,12 @@ pub fn build_app_state_with_gate(
         known_mcp_servers: RwLock::new(known_mcp_servers),
         mcp_registry,
         history_store,
-        router_config: Arc::new(router_config),
+        router_config: RwLock::new(router_config),
         router_healthy: AtomicBool::new(false),
         approval_gate,
-        auto_decider,
+        auto_decider: RwLock::new(auto_decider),
         compactor,
-        selector,
+        selector: RwLock::new(selector),
         execution_store,
         delegator: OnceLock::new(),
         channel_verifier: Arc::new(crate::adapters::channel::HmacSha256Verifier),
@@ -373,8 +399,11 @@ pub fn build_app_state_with_gate(
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
-    let cors =
-        crate::net::cors_layer(&state.config.cors_origins).expect("validated at config load");
+    // CORS is built once at boot and is NOT rotated by a settings Apply: the
+    // layer is installed on the listener, and rebuilding the router in live
+    // would change the listener itself. Changing CORS_ORIGINS needs a restart.
+    let cors = crate::net::cors_layer(&state.config_snapshot().cors_origins)
+        .expect("validated at config load");
 
     // Public surface: chat, webhooks, health, models, MCP, docs and the
     // skill listing endpoint. None of these is admin-gated.
@@ -459,6 +488,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
 pub async fn build_runtime(logs: Arc<Mutex<VecDeque<String>>>) -> Result<Runtime, AppError> {
     let mut config = Config::from_env()?;
+    // One boot load decides the router, its thresholds and every stack built
+    // here (the startup probe, interactive setup and the final stack).
+    let router_config = load_router_config();
 
     if let Err(err) = crate::core::paths::ensure_dirs() {
         tracing::error!(error = %err, "Failed to create data directories");
@@ -487,41 +519,6 @@ pub async fn build_runtime(logs: Arc<Mutex<VecDeque<String>>>) -> Result<Runtime
     }
 
     let base_dir = crate::core::paths::get_base_dir();
-    let mcp_reload: Arc<dyn Fn() + Send + Sync> = {
-        let reload_registry = mcp_registry_inner.clone();
-        let mcp_servers_dir = base_dir.join("mcp-servers");
-        Arc::new(move || {
-            if !mcp_servers_dir.exists() {
-                return;
-            }
-            let mut configs = Vec::new();
-            if let Ok(entries) = fs::read_dir(&mcp_servers_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|e| e.to_str()) != Some("toml") {
-                        continue;
-                    }
-                    if let Ok(content) = fs::read_to_string(&path) {
-                        if let Ok(cfg) = toml::from_str::<McpServerConfig>(&content) {
-                            if cfg.enabled {
-                                configs.push(cfg);
-                            }
-                        }
-                    }
-                }
-            }
-            if let Err(err) = reload_registry.reload_from_configs(&configs) {
-                tracing::error!(error = %err, "Failed to reload MCP server configs");
-            } else {
-                tracing::info!(count = configs.len(), "MCP server configs reloaded");
-            }
-        })
-    };
-    let reloader = HotReloader::new(agent_registry.clone(), known_mcp_servers.clone())
-        .with_mcp_reload(mcp_reload);
-    if let Err(err) = reloader.watch(&base_dir) {
-        tracing::error!(path = %base_dir.display(), error = %err, "Failed to watch base folder; hot reload disabled");
-    }
 
     let skill_manager = Arc::new(SkillManager::new());
     skill_manager.scan_and_load();
@@ -533,7 +530,9 @@ pub async fn build_runtime(logs: Arc<Mutex<VecDeque<String>>>) -> Result<Runtime
     // stack itself is rebuilt below with RAG/agent-runtime attached; only its
     // chat provider is needed at this point.
     let mut provider_impl: Arc<dyn LLMProvider + Send + Sync> =
-        build_provider_stack(&config)?.provider.clone();
+        build_provider_stack(&config, &router_config)?
+            .provider
+            .clone();
 
     tracing::info!(provider_url = %provider_impl.get_base_url(), "Verifying LLM provider health");
     let health_ok = provider_impl.health_check().await.is_ok();
@@ -676,7 +675,7 @@ pub async fn build_runtime(logs: Arc<Mutex<VecDeque<String>>>) -> Result<Runtime
     // the user entered; otherwise build one from the boot configuration.
     let stack = match setup_stack {
         Some(stack) => stack,
-        None => build_provider_stack(&config)?,
+        None => build_provider_stack(&config, &router_config)?,
     };
     // Build the companions FROM THE SELECTED STACK. Doing it from `config` (the
     // old behaviour) meant a non-Ollama provider got a broken Ollama embedder
@@ -721,8 +720,30 @@ pub async fn build_runtime(logs: Arc<Mutex<VecDeque<String>>>) -> Result<Runtime
         let guard = state.services.read().await;
         (**guard).clone()
     };
-    build_companions_for_state(&state, &config, &mut stack);
+    let boot_router_config = state.router_config_snapshot();
+    build_companions_for_state(&state, &config, &boot_router_config, &mut stack);
     state.replace_services(stack).await;
+
+    // Hot reload starts only now, once `AppState` exists and owns the live MCP
+    // ID list. The MCP callback re-reads the manifests and publishes the IDs
+    // on that state; the reloader resolves them through a closure over the
+    // same `Arc`, so a reload after a config change uses the new IDs rather
+    // than the list captured at boot. Starting earlier would have no state to
+    // publish to and could reload agents before the stack is installed.
+    let mcp_reload = mcp_reload_callback(
+        mcp_registry_inner.clone(),
+        base_dir.join("mcp-servers"),
+        state.clone(),
+    );
+    let live_mcp_ids = {
+        let state = state.clone();
+        Arc::new(move || state.mcp_server_ids()) as McpIdsFn
+    };
+    let reloader =
+        HotReloader::new(agent_registry.clone(), live_mcp_ids).with_mcp_reload(mcp_reload);
+    if let Err(err) = reloader.watch(&base_dir) {
+        tracing::error!(path = %base_dir.display(), error = %err, "Failed to watch base folder; hot reload disabled");
+    }
 
     // Approval reaper (Task 3): resume turns parked on a decision a human made
     // while this process was down. The first pass runs BEFORE boot recovery
@@ -747,18 +768,19 @@ pub async fn build_runtime(logs: Arc<Mutex<VecDeque<String>>>) -> Result<Runtime
     // the first request, not after the first routed chat. Non-fatal either
     // way: a router down at boot degrades the service, it does not stop it —
     // the same posture `startup_plan` takes for the provider.
-    if state.router_config.enabled {
-        let url = state.router_config.url.clone();
-        let timeout_ms = state.router_config.timeout_ms;
+    let router_config = state.router_config_snapshot();
+    if router_config.enabled {
+        let url = router_config.url.clone();
+        let timeout_ms = router_config.timeout_ms;
         let healthy = tokio::task::spawn_blocking(move || probe_router_origin(&url, timeout_ms))
             .await
             .unwrap_or(false);
         state.record_router_health(healthy);
         if healthy {
-            tracing::info!(url = %state.router_config.url, "Decision router reachable at startup");
+            tracing::info!(url = %router_config.url, "Decision router reachable at startup");
         } else {
             tracing::warn!(
-                url = %state.router_config.url,
+                url = %router_config.url,
                 "Decision router unreachable at startup; /api/health reports degraded until it answers"
             );
         }
@@ -1199,22 +1221,15 @@ pub fn openai_compatible_embeddings_fallback(
 /// to each adapter as a separate argument and never placed in a URL, an error
 /// string or a log line. A capability an upstream cannot offer is reported as
 /// missing rather than faked, so health can degrade honestly.
-pub fn build_provider_stack(config: &Config) -> Result<ProviderStack, AppError> {
-    // Routing is inert by default, mirroring the Ollama path in
-    // `build_app_state`. Its tuning lives in `RouterConfig`, not `Config`;
-    // loading it here is what gives the non-Ollama decision adapters the
-    // operator's `ROUTER_MODEL`/`ROUTER_TIMEOUT_MS` instead of hard-coded values.
-    // An unusable config is non-fatal, exactly as on the Ollama boot path.
-    let router_config = match RouterConfig::load() {
-        Ok(loaded) => loaded,
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                "Invalid router configuration; falling back to defaults (routing disabled)"
-            );
-            RouterConfig::default()
-        }
-    };
+pub fn build_provider_stack(
+    config: &Config,
+    router_config: &RouterConfig,
+) -> Result<ProviderStack, AppError> {
+    // `RouterConfig` is loaded exactly once by the caller (boot or a settings
+    // Apply) and passed in, so the stack's router, the state's router thresholds
+    // and the companions wrapping that router cannot disagree. Routing is still
+    // inert by default; an unusable config was already downgraded to defaults by
+    // `load_router_config`, never made fatal to a working server.
 
     // Profile overlays (`providers.toml`) are read once and passed into the
     // direct adapters below, so a custom `api_key_env` or `base_url` reaches
@@ -1227,7 +1242,7 @@ pub fn build_provider_stack(config: &Config) -> Result<ProviderStack, AppError> 
 
     let provider: Arc<dyn LLMProvider + Send + Sync>;
     let embeddings: Option<Arc<dyn EmbeddingProvider>>;
-    let router: Option<Arc<dyn DecisionRouter>>;
+    let mut router: Option<Arc<dyn DecisionRouter>>;
 
     match config.provider {
         ProviderKind::Ollama => {
@@ -1355,6 +1370,13 @@ pub fn build_provider_stack(config: &Config) -> Result<ProviderStack, AppError> 
             router = None;
         }
     }
+
+    // The native decision adapters (OpenRouter/OpenCode) installed a router in
+    // their arm; Ollama, OpenAI-compatible, Anthropic and Gemini have no d1
+    // endpoint of their own. Attach the separate llama.cpp router on that path
+    // from the SAME config that produced the state's thresholds, so an Apply
+    // never leaves `router_config.enabled = true` with `stack.router = None`.
+    attach_llama_cpp_router(&mut router, router_config);
 
     tracing::info!(provider = %config.provider, "Provider stack initialized");
 
@@ -1713,9 +1735,9 @@ impl CompanionHandles {
             context_store: state.context_store.clone(),
             history_store: state.history_store.clone(),
             approval_gate: state.approval_gate.clone(),
-            auto_decider: state.auto_decider.clone(),
+            auto_decider: state.auto_decider_snapshot(),
             compactor: state.compactor.clone(),
-            selector: state.selector.clone(),
+            selector: state.selector_snapshot(),
             observability: state.observability.clone(),
             execution_store: state.execution_store.clone(),
             delegator: state.delegator(),
@@ -1817,8 +1839,25 @@ pub fn build_companions(handles: &CompanionHandles, config: &Config, stack: &mut
 
 /// Convenience: build companions using the handles on a live `AppState`. Used
 /// by a settings Apply and by tests that install companions onto a running
-/// state; boot uses [`build_companions`] directly (no `AppState` yet).
-pub fn build_companions_for_state(state: &AppState, config: &Config, stack: &mut ProviderStack) {
+/// state; boot calls it too (with its own config and router once `AppState`
+/// exists) so there is one engine-building path.
+///
+/// `auto_decider` and `selector` are deliberately **not** read from the state
+/// here: they are derived from `RouterConfig`'s `min_confidence` and wrap the
+/// router on `stack`, so reusing the boot handles after an Apply would leave
+/// `Auto` approvals and model selection on the old thresholds. Both are rebuilt
+/// from the passed router config, installed on the state, and only then handed
+/// to the engine builder. The gate, compactor, store and exporter still come
+/// from `CompanionHandles::from_state` — those must survive the swap unchanged.
+pub fn build_companions_for_state(
+    state: &AppState,
+    config: &Config,
+    router_config: &RouterConfig,
+    stack: &mut ProviderStack,
+) {
+    let auto_decider = build_auto_decider(router_config, stack.router.as_ref());
+    let selector = build_model_selector(router_config, stack.router.as_ref());
+    state.replace_routing_companions(auto_decider, selector);
     build_companions(&CompanionHandles::from_state(state), config, stack);
 }
 
@@ -1840,15 +1879,14 @@ pub fn install_state_enricher(state: &AppState, config: &Config, stack: &Provide
     state.replace_context_enricher(enricher);
 }
 
-/// Load MCP server configs from the `mcp-servers/` directory.
-/// Returns (server_ids, configs) for enabled servers.
-fn load_mcp_server_configs() -> (Vec<String>, Vec<McpServerConfig>) {
-    let dir = crate::core::paths::get_base_dir().join("mcp-servers");
+/// Read enabled MCP manifests from `dir`. Shared by boot and the hot-reload
+/// callback so the two paths cannot disagree about what a config file means.
+fn read_mcp_configs(dir: &Path) -> Vec<McpServerConfig> {
     if !dir.exists() {
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     }
     let mut configs = Vec::new();
-    if let Ok(entries) = fs::read_dir(&dir) {
+    if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("toml") {
@@ -1868,10 +1906,48 @@ fn load_mcp_server_configs() -> (Vec<String>, Vec<McpServerConfig>) {
             }
         }
     }
+    configs
+}
+
+/// Load MCP server configs from the boot base directory. Returns
+/// `(server_ids, configs)` for enabled servers.
+fn load_mcp_server_configs() -> (Vec<String>, Vec<McpServerConfig>) {
+    let dir = crate::core::paths::get_base_dir().join("mcp-servers");
+    let configs = read_mcp_configs(&dir);
 
     let ids: Vec<String> = configs.iter().map(|c| c.id.clone()).collect();
     tracing::info!(count = configs.len(), server_ids = ?ids, "Loaded MCP server configs");
     (ids, configs)
+}
+
+/// The watch callback's whole job: re-read the MCP connections, then publish
+/// their IDs on the live state before agents are reloaded. Extracted so the
+/// wiring is testable without booting the server.
+///
+/// Publication is deliberately fail-closed: if the connections could not be
+/// rebuilt, the previously known IDs stay on `AppState` rather than sending
+/// agents after servers that are not registered.
+pub fn reload_mcp_configs_for_state(registry: &StaticMcpRegistry, dir: &Path, state: &AppState) {
+    let configs = read_mcp_configs(dir);
+    if let Err(err) = registry.reload_from_configs(&configs) {
+        tracing::error!(error = %err, "Failed to reload MCP server configs");
+        return;
+    }
+
+    let ids: Vec<String> = configs.iter().map(|c| c.id.clone()).collect();
+    state.set_mcp_server_ids(ids.clone());
+    tracing::info!(count = ids.len(), server_ids = ?ids, "MCP server configs reloaded");
+}
+
+/// The callback the watcher receives. Keeping its construction here (rather
+/// than inline in `build_runtime`) lets a test invoke the very callback that
+/// production installs and observe the IDs it publishes on `AppState`.
+pub fn mcp_reload_callback(
+    registry: Arc<StaticMcpRegistry>,
+    dir: PathBuf,
+    state: Arc<AppState>,
+) -> McpReloadFn {
+    Arc::new(move || reload_mcp_configs_for_state(&registry, &dir, &state))
 }
 
 pub fn start_grpc_server(runtime: &Runtime) -> tokio::task::JoinHandle<()> {

@@ -18,7 +18,7 @@ use llama_r::domain::models::{ChatMessage, ChatRequest, ChatResponse, ChatStream
 use llama_r::ports::mcp::McpServerRegistry;
 use llama_r::providers::openai_compatible::OpenAiCompatibleProvider;
 use llama_r::providers::registry::ProviderRegistry;
-use llama_r::runtime::{build_app_state, build_provider_stack};
+use llama_r::runtime::{build_app_state, build_provider_stack, load_router_config};
 use llama_r::services::agent_registry::AgentRegistry;
 use llama_r::services::provider_stack::{FallbackProvider, ProviderStack};
 use llama_r::services::skill_manager::SkillManager;
@@ -351,8 +351,11 @@ fn startup_without_credentials_has_no_fallback() {
     let _lock = test_lock();
     let _env = EnvGuard::fresh();
 
-    let stack = build_provider_stack(&startup_config("http://127.0.0.1:11434", "model"))
-        .expect("build stack");
+    let stack = build_provider_stack(
+        &startup_config("http://127.0.0.1:11434", "model"),
+        &load_router_config(),
+    )
+    .expect("build stack");
     assert!(
         stack.fallback_provider.is_none(),
         "no usable fallback exists without credentials"
@@ -368,8 +371,11 @@ fn startup_picks_the_first_usable_profile_when_its_key_is_set() {
     let dummy = "sk-dummy-key-never-sent";
     _env.set_key("ANTHROPIC_API_KEY", dummy);
 
-    let stack = build_provider_stack(&startup_config("http://127.0.0.1:11434", "model"))
-        .expect("build stack");
+    let stack = build_provider_stack(
+        &startup_config("http://127.0.0.1:11434", "model"),
+        &load_router_config(),
+    )
+    .expect("build stack");
     let fallback = stack.fallback_provider.expect("anthropic is now usable");
 
     // Built-ins sorted by name: anthropic, gemini, ollama, openai-compatible,
@@ -390,8 +396,11 @@ async fn with_no_usable_fallback_the_real_connection_error_survives() {
     let _env = EnvGuard::fresh();
 
     let a = StubServer::start(500, serde_json::json!({"error": "upstream down"})).await;
-    let stack =
-        build_provider_stack(&startup_config(&a.url(), "requested-model")).expect("build stack");
+    let stack = build_provider_stack(
+        &startup_config(&a.url(), "requested-model"),
+        &load_router_config(),
+    )
+    .expect("build stack");
     let state = state_for(stack);
 
     let err = execute_chat(&state, chat("hello"), selection())
