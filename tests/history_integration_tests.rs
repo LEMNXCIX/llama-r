@@ -1542,6 +1542,81 @@ async fn sqlite_list_conversations_clamps_size_and_saturates_offset() {
     assert_eq!(minimum.len(), 1, "a zero page size means one row");
 }
 
+#[tokio::test]
+async fn sqlite_compaction_summaries_round_trip_by_turn_range_and_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("compaction.db");
+    let store = SqliteConversationStore::open(&db, "http://127.0.0.1:1", "m").unwrap();
+    let budget = "200:512";
+
+    assert_eq!(
+        store
+            .get_compaction_summary("conv-1", 5, budget)
+            .await
+            .unwrap(),
+        None,
+        "a cold cache must miss"
+    );
+
+    store
+        .put_compaction_summary("conv-1", 5, budget, "resumen")
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_compaction_summary("conv-1", 5, budget)
+            .await
+            .unwrap(),
+        Some("resumen".to_string())
+    );
+    assert_eq!(
+        store
+            .get_compaction_summary("conv-1", 6, budget)
+            .await
+            .unwrap(),
+        None,
+        "a different turn_range_end is a different compaction"
+    );
+    assert_eq!(
+        store
+            .get_compaction_summary("conv-2", 5, budget)
+            .await
+            .unwrap(),
+        None,
+        "a different conversation is a different compaction"
+    );
+
+    // Upsert on the same (conversation, turn_range_end): a changed budget must
+    // invalidate the old summary rather than serve it with a wrong window.
+    store
+        .put_compaction_summary("conv-1", 5, "300:512", "otro resumen")
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_compaction_summary("conv-1", 5, budget)
+            .await
+            .unwrap(),
+        None,
+        "the stale budget key must miss"
+    );
+    assert_eq!(
+        store
+            .get_compaction_summary("conv-1", 5, "300:512")
+            .await
+            .unwrap(),
+        Some("otro resumen".to_string())
+    );
+
+    // No conversation row was created and the continuous-learning `summaries`
+    // table stays empty: this cache is deliberately a separate keyspace.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let summaries: i64 = conn
+        .query_row("SELECT COUNT(*) FROM summaries", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(summaries, 0, "compaction cache must not touch `summaries`");
+}
+
 /// A real store in an otherwise minimal `AppState`, so the handlers are driven
 /// through the same extractors they use in production (without the admin
 /// middleware, which is tested elsewhere).

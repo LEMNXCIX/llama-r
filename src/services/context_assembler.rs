@@ -11,7 +11,8 @@ use crate::context::analyzer::ContextEnricher;
 use crate::domain::agent::Agent;
 use crate::domain::models::ChatMessage;
 use crate::error::AppError;
-use crate::ports::compaction::{CompactRequest, ContextCompactor};
+use crate::ports::compaction::{CompactRequest, CompactResult, ContextCompactor};
+use crate::ports::history::ConversationStore;
 use crate::ports::model_selection::{
     ModelCandidate, ModelSelectionRequest, ModelSelector, SelectionReason,
 };
@@ -41,6 +42,12 @@ pub struct ContextAssembler {
     /// only *prior* turns, so without this the router would classify the previous
     /// request instead of the one being answered.
     prompt_hint: Option<String>,
+    /// Optional compaction cache. All three coordinates must be present for a
+    /// lookup: a store without a conversation id (or a caller without a store)
+    /// keeps the old, always-compact behaviour.
+    compaction_store: Option<Arc<dyn ConversationStore>>,
+    compaction_conversation_id: Option<String>,
+    compaction_turn_range_end: Option<u32>,
 }
 
 impl ContextAssembler {
@@ -51,6 +58,9 @@ impl ContextAssembler {
             selector: Arc::new(CurrentModelSelector),
             relative_costs: HashMap::new(),
             prompt_hint: None,
+            compaction_store: None,
+            compaction_conversation_id: None,
+            compaction_turn_range_end: None,
         }
     }
 
@@ -71,6 +81,30 @@ impl ContextAssembler {
     pub fn with_prompt_hint(mut self, prompt_hint: String) -> Self {
         self.prompt_hint = Some(prompt_hint);
         self
+    }
+
+    /// Enable the additive compaction cache for this turn. `None` for the
+    /// store means "no cache available", which is what a light build or a
+    /// failed history store gets; a missing conversation id does the same.
+    pub fn with_compaction_cache(
+        mut self,
+        store: Option<Arc<dyn ConversationStore>>,
+        conversation_id: Option<String>,
+        turn_range_end: u32,
+    ) -> Self {
+        self.compaction_store = store;
+        self.compaction_conversation_id = conversation_id;
+        self.compaction_turn_range_end = Some(turn_range_end);
+        self
+    }
+
+    /// The three cache coordinates, or `None` when this turn is not cacheable.
+    fn cache_coordinates(&self) -> Option<(&dyn ConversationStore, &str, u32)> {
+        Some((
+            self.compaction_store.as_deref()?,
+            self.compaction_conversation_id.as_deref()?,
+            self.compaction_turn_range_end?,
+        ))
     }
 
     /// Assemble one turn. `capabilities` comes from the same resolution the
@@ -110,25 +144,90 @@ impl ContextAssembler {
         };
 
         let budget_tokens = budget(capabilities, agent);
+        // Budget + reserved is the invalidation key. Prompt length is
+        // deliberately excluded: it changes on every turn (and with every
+        // optimization tweak), which would make the cache thrash. A changed
+        // budget or reserved allowance is a different compaction policy, so
+        // it must not reuse an older summary.
+        let budget_key = format!("{budget_tokens}:{DEFAULT_RESERVED_TOKENS}");
         let compacted = if budget_tokens == 0 {
             // No known window on either side: keep the current behaviour and do
-            // not even consult the compactor.
+            // not even consult the compactor or the cache.
             None
         } else {
-            let request = CompactRequest {
-                system_prompt: instructions.clone(),
-                history: history.clone(),
-                budget_tokens,
-                reserved_tokens: DEFAULT_RESERVED_TOKENS,
+            // A cache hit avoids the expensive summarizer entirely. The cache
+            // only stores the memory text, so the original history is handed
+            // back on a hit rather than trying to reconstruct a compactor's
+            // private suffix policy here.
+            let cached = match self.cache_coordinates() {
+                Some((store, conversation_id, turn_range_end)) => {
+                    match store
+                        .get_compaction_summary(conversation_id, turn_range_end, &budget_key)
+                        .await
+                    {
+                        Ok(Some(summary)) if !summary.trim().is_empty() => Some(CompactResult {
+                            memory: Some(summary),
+                            history: history.clone(),
+                        }),
+                        Ok(_) => None,
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "compaction summary cache read failed; compacting this turn"
+                            );
+                            None
+                        }
+                    }
+                }
+                None => None,
             };
-            match self.compactor.compact(request).await {
-                Ok(result) => Some(result),
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "context compaction failed; using the original prompt and history"
-                    );
-                    None
+
+            if cached.is_some() {
+                cached
+            } else {
+                let request = CompactRequest {
+                    system_prompt: instructions.clone(),
+                    history: history.clone(),
+                    budget_tokens,
+                    reserved_tokens: DEFAULT_RESERVED_TOKENS,
+                    conversation_id: self.compaction_conversation_id.clone(),
+                    turn_range_end: self.compaction_turn_range_end.unwrap_or_default(),
+                };
+                match self.compactor.compact(request).await {
+                    Ok(result) => {
+                        // Best effort: a cache write failure never fails a chat.
+                        // Only a real summary is worth caching; an empty one
+                        // means "nothing was dropped" and must be retried.
+                        if let (Some((store, conversation_id, turn_range_end)), Some(summary)) =
+                            (self.cache_coordinates(), result.memory.as_deref())
+                        {
+                            let summary = summary.trim().to_string();
+                            if !summary.is_empty() {
+                                if let Err(err) = store
+                                    .put_compaction_summary(
+                                        conversation_id,
+                                        turn_range_end,
+                                        &budget_key,
+                                        &summary,
+                                    )
+                                    .await
+                                {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "failed to cache the compaction summary; next turn may re-summarize"
+                                    );
+                                }
+                            }
+                        }
+                        Some(result)
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "context compaction failed; using the original prompt and history"
+                        );
+                        None
+                    }
                 }
             }
         };

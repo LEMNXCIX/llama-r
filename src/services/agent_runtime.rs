@@ -152,9 +152,20 @@ impl AgentRuntime {
         // The selector itself is one shared companion handle from boot/Apply.
         let relative_costs =
             crate::providers::model_costs::load_relative_costs(&crate::core::paths::get_base_dir());
+        // The turn range identifies *which* prefix of this conversation the
+        // summary covers. `history` holds prior user/assistant rows only, so
+        // its length grows as the thread grows (and saturates at the bounded
+        // `get_history` window), which is exactly the "same prefix again"
+        // signal the compaction cache needs.
+        let turn_range_end = u32::try_from(req.history.len()).unwrap_or(u32::MAX);
         let assembler = ContextAssembler::new(self.enricher.clone(), self.compactor.clone())
             .with_selector(self.selector.clone(), relative_costs)
-            .with_prompt_hint(req.user_message.clone());
+            .with_prompt_hint(req.user_message.clone())
+            .with_compaction_cache(
+                self.history.clone(),
+                req.conversation_id.clone(),
+                turn_range_end,
+            );
         let assembled = assembler
             .assemble_with_instructions(
                 &agent,

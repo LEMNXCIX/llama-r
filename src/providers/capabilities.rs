@@ -67,8 +67,11 @@ struct CapabilityEntry {
 }
 
 /// Capabilities observed from the providers as they run today. Prefixes are
-/// lower-case family names; a model matches when it starts with one. Costs and
-/// token limits are intentionally left unset — nothing quotes them reliably.
+/// lower-case family names; a model matches when it starts with one. Costs are
+/// intentionally left unset — nothing quotes them reliably. Context windows are
+/// approximate, documented catalog values (never prices): a caller uses them to
+/// decide whether history needs compaction, and a missing entry stays
+/// conservative (`None`, i.e. no claimed limit).
 static CAPABILITY_TABLE: &[CapabilityEntry] = &[
     // Ollama: the local server streams, attaches tools and serves embeddings.
     CapabilityEntry {
@@ -78,6 +81,7 @@ static CAPABILITY_TABLE: &[CapabilityEntry] = &[
             streaming: true,
             tool_calling: true,
             embeddings: true,
+            max_context_tokens: Some(128_000),
             ..ModelCapabilities::conservative()
         },
     },
@@ -88,6 +92,7 @@ static CAPABILITY_TABLE: &[CapabilityEntry] = &[
             streaming: true,
             tool_calling: true,
             embeddings: true,
+            max_context_tokens: Some(128_000),
             ..ModelCapabilities::conservative()
         },
     },
@@ -98,6 +103,7 @@ static CAPABILITY_TABLE: &[CapabilityEntry] = &[
             streaming: true,
             tool_calling: true,
             embeddings: true,
+            max_context_tokens: Some(128_000),
             ..ModelCapabilities::conservative()
         },
     },
@@ -108,6 +114,7 @@ static CAPABILITY_TABLE: &[CapabilityEntry] = &[
             streaming: true,
             tool_calling: true,
             embeddings: true,
+            max_context_tokens: Some(128_000),
             ..ModelCapabilities::conservative()
         },
     },
@@ -118,6 +125,7 @@ static CAPABILITY_TABLE: &[CapabilityEntry] = &[
             streaming: true,
             tool_calling: true,
             embeddings: true,
+            max_context_tokens: Some(128_000),
             ..ModelCapabilities::conservative()
         },
     },
@@ -128,6 +136,7 @@ static CAPABILITY_TABLE: &[CapabilityEntry] = &[
             streaming: true,
             tool_calling: true,
             embeddings: true,
+            max_context_tokens: Some(128_000),
             ..ModelCapabilities::conservative()
         },
     },
@@ -138,6 +147,7 @@ static CAPABILITY_TABLE: &[CapabilityEntry] = &[
             streaming: true,
             tool_calling: true,
             embeddings: true,
+            max_context_tokens: Some(128_000),
             ..ModelCapabilities::conservative()
         },
     },
@@ -149,6 +159,7 @@ static CAPABILITY_TABLE: &[CapabilityEntry] = &[
         capabilities: ModelCapabilities {
             tool_calling: true,
             embeddings: true,
+            max_context_tokens: Some(128_000),
             ..ModelCapabilities::conservative()
         },
     },
@@ -158,6 +169,7 @@ static CAPABILITY_TABLE: &[CapabilityEntry] = &[
         capabilities: ModelCapabilities {
             tool_calling: true,
             embeddings: true,
+            max_context_tokens: Some(128_000),
             ..ModelCapabilities::conservative()
         },
     },
@@ -167,6 +179,7 @@ static CAPABILITY_TABLE: &[CapabilityEntry] = &[
         capabilities: ModelCapabilities {
             tool_calling: true,
             embeddings: true,
+            max_context_tokens: Some(128_000),
             ..ModelCapabilities::conservative()
         },
     },
@@ -176,6 +189,7 @@ static CAPABILITY_TABLE: &[CapabilityEntry] = &[
         capabilities: ModelCapabilities {
             tool_calling: true,
             embeddings: true,
+            max_context_tokens: Some(128_000),
             ..ModelCapabilities::conservative()
         },
     },
@@ -185,6 +199,7 @@ static CAPABILITY_TABLE: &[CapabilityEntry] = &[
         capabilities: ModelCapabilities {
             tool_calling: true,
             embeddings: true,
+            max_context_tokens: Some(128_000),
             ..ModelCapabilities::conservative()
         },
     },
@@ -194,6 +209,7 @@ static CAPABILITY_TABLE: &[CapabilityEntry] = &[
         capabilities: ModelCapabilities {
             tool_calling: true,
             embeddings: true,
+            max_context_tokens: Some(128_000),
             ..ModelCapabilities::conservative()
         },
     },
@@ -203,6 +219,7 @@ static CAPABILITY_TABLE: &[CapabilityEntry] = &[
         capabilities: ModelCapabilities {
             tool_calling: true,
             embeddings: true,
+            max_context_tokens: Some(128_000),
             ..ModelCapabilities::conservative()
         },
     },
@@ -222,6 +239,7 @@ static CAPABILITY_TABLE: &[CapabilityEntry] = &[
             streaming: true,
             tool_calling: true,
             vision: true,
+            max_context_tokens: Some(200_000),
             ..ModelCapabilities::conservative()
         },
     },
@@ -232,6 +250,7 @@ static CAPABILITY_TABLE: &[CapabilityEntry] = &[
             streaming: true,
             tool_calling: true,
             vision: true,
+            max_context_tokens: Some(1_000_000),
             ..ModelCapabilities::conservative()
         },
     },
@@ -242,6 +261,7 @@ static CAPABILITY_TABLE: &[CapabilityEntry] = &[
             streaming: true,
             tool_calling: true,
             vision: true,
+            max_context_tokens: Some(128_000),
             ..ModelCapabilities::conservative()
         },
     },
@@ -252,6 +272,7 @@ static CAPABILITY_TABLE: &[CapabilityEntry] = &[
             streaming: true,
             tool_calling: true,
             vision: true,
+            max_context_tokens: Some(128_000),
             ..ModelCapabilities::conservative()
         },
     },
@@ -262,6 +283,7 @@ static CAPABILITY_TABLE: &[CapabilityEntry] = &[
             streaming: true,
             tool_calling: true,
             vision: true,
+            max_context_tokens: Some(128_000),
             ..ModelCapabilities::conservative()
         },
     },
@@ -309,14 +331,61 @@ mod tests {
         assert!(!caps.json_mode);
         assert!(!caps.reasoning);
         assert!(!caps.embeddings);
+        assert_eq!(caps.max_context_tokens, None);
     }
 
     #[test]
     fn costs_are_optional_and_absent_by_default() {
         let caps = capabilities_for(ProviderKind::Ollama, "llama3.2");
-        assert_eq!(caps.max_context_tokens, None);
         assert_eq!(caps.cost_per_1m_input, None);
         assert_eq!(caps.cost_per_1m_output, None);
+    }
+
+    #[test]
+    fn known_prefixes_declare_real_context_windows() {
+        // Approximate, documented windows — never prices. OpenCode and an
+        // unknown prefix stay conservative (`None`), so no caller may assume a
+        // limit the catalog does not actually know.
+        for (provider, model, expected) in [
+            (ProviderKind::Ollama, "llama3.2", Some(128_000)),
+            (ProviderKind::Ollama, "mistral-small", Some(128_000)),
+            (ProviderKind::Ollama, "qwen2.5", Some(128_000)),
+            (ProviderKind::Ollama, "gemma3", Some(128_000)),
+            (ProviderKind::Ollama, "phi4", Some(128_000)),
+            (ProviderKind::Ollama, "deepseek-r1", Some(128_000)),
+            (ProviderKind::Ollama, "nomic-embed-text", Some(128_000)),
+            (ProviderKind::OpenRouter, "openai/gpt-4o", Some(128_000)),
+            (
+                ProviderKind::OpenRouter,
+                "anthropic/claude-3.5",
+                Some(128_000),
+            ),
+            (
+                ProviderKind::OpenRouter,
+                "google/gemini-flash",
+                Some(128_000),
+            ),
+            (
+                ProviderKind::OpenRouter,
+                "meta-llama/llama-3",
+                Some(128_000),
+            ),
+            (ProviderKind::OpenRouter, "mistralai/mistral", Some(128_000)),
+            (ProviderKind::OpenRouter, "deepseek/deepseek", Some(128_000)),
+            (ProviderKind::OpenRouter, "qwen/qwen-2.5", Some(128_000)),
+            (ProviderKind::OpenAiCompatible, "gpt-4o", Some(128_000)),
+            (ProviderKind::OpenAiCompatible, "o1-preview", Some(128_000)),
+            (ProviderKind::OpenAiCompatible, "o3-mini", Some(128_000)),
+            (ProviderKind::Anthropic, "claude-3-5-sonnet", Some(200_000)),
+            (ProviderKind::Gemini, "gemini-1.5-pro", Some(1_000_000)),
+            (ProviderKind::OpenCode, "any-model", None),
+        ] {
+            let caps = capabilities_for(provider, model);
+            assert_eq!(
+                caps.max_context_tokens, expected,
+                "{provider}/{model} must report its catalog window"
+            );
+        }
     }
 
     #[test]

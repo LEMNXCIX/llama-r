@@ -714,3 +714,53 @@ fn a_turn_uses_the_compactor_companion() {
     assert_eq!(run.history.len(), 1, "only the newest turn survives");
     assert_eq!(run.history[0].content, "new question");
 }
+
+/// A compactor that records the cache keys it was handed, so the runtime
+/// plumbing can be asserted without a real conversation store.
+struct KeyCapturingCompactor {
+    seen: Arc<Mutex<Vec<(Option<String>, u32)>>>,
+}
+
+#[async_trait::async_trait]
+impl ContextCompactor for KeyCapturingCompactor {
+    async fn compact(&self, req: CompactRequest) -> Result<CompactResult, String> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((req.conversation_id.clone(), req.turn_range_end));
+        Ok(CompactResult {
+            memory: None,
+            history: req.history,
+        })
+    }
+}
+
+#[test]
+fn a_turn_passes_the_conversation_and_turn_range_to_compaction() {
+    let _guard = env_lock().lock().unwrap();
+    let (mut runtime, _seen) = world(&[], &[]);
+    let keys = Arc::new(Mutex::new(Vec::new()));
+    runtime.compactor = Arc::new(KeyCapturingCompactor { seen: keys.clone() });
+
+    let mut req = request();
+    req.conversation_id = Some("conv-42".to_string());
+    req.history = vec![
+        ChatMessage {
+            role: "user".into(),
+            content: "old question".into(),
+        },
+        ChatMessage {
+            role: "assistant".into(),
+            content: "old answer".into(),
+        },
+    ];
+    chat_blocking(&runtime, req);
+
+    let keys = keys.lock().unwrap();
+    assert_eq!(keys.len(), 1, "one compaction attempt per turn");
+    assert_eq!(keys[0].0.as_deref(), Some("conv-42"));
+    assert_eq!(
+        keys[0].1, 2,
+        "turn_range_end is derived from the history len"
+    );
+}

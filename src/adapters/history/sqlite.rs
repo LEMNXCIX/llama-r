@@ -133,6 +133,19 @@ impl SqliteConversationStore {
                 indexed_in_rag  INTEGER NOT NULL DEFAULT 0,
                 created_at      INTEGER NOT NULL
             );
+
+            -- Additive cache for the active-context compactor. Deliberately a
+            -- different keyspace from `summaries` (continuous learning / RAG):
+            -- no agent id, no indexed flag, and no FK to `conversations`, so a
+            -- cache write cannot be blocked by a missing conversation row.
+            CREATE TABLE IF NOT EXISTS compaction_summaries (
+                conversation_id TEXT NOT NULL,
+                turn_range_end  INTEGER NOT NULL,
+                budget_key      TEXT NOT NULL,
+                summary_text    TEXT NOT NULL,
+                created_at      INTEGER NOT NULL,
+                PRIMARY KEY (conversation_id, turn_range_end)
+            );
             "#,
         )
         .map_err(|e| format!("migration error: {e}"))?;
@@ -722,6 +735,67 @@ impl ConversationStore for SqliteConversationStore {
             params![id, conversation_id, tool_name, if success { 1 } else { 0 }, now],
         )
         .map_err(|e| format!("db insert tool event error: {e}"))?;
+        Ok(())
+    }
+
+    async fn get_compaction_summary(
+        &self,
+        conversation_id: &str,
+        turn_range_end: u32,
+        budget_key: &str,
+    ) -> Result<Option<String>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| format!("lock poisoned: {e}"))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT summary_text FROM compaction_summaries \
+                 WHERE conversation_id = ?1 AND turn_range_end = ?2 AND budget_key = ?3",
+            )
+            .map_err(|e| format!("db prepare error: {e}"))?;
+        let mut rows = stmt
+            .query(params![conversation_id, turn_range_end as i64, budget_key])
+            .map_err(|e| format!("db query error: {e}"))?;
+        match rows.next().map_err(|e| format!("db row read error: {e}"))? {
+            Some(row) => {
+                let summary: String = row.get(0).map_err(|e| format!("db row read error: {e}"))?;
+                Ok(Some(summary))
+            }
+            None => Ok(None),
+        }
+    }
+
+    async fn put_compaction_summary(
+        &self,
+        conversation_id: &str,
+        turn_range_end: u32,
+        budget_key: &str,
+        summary_text: &str,
+    ) -> Result<(), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| format!("lock poisoned: {e}"))?;
+        let now = chrono::Utc::now().timestamp();
+        // Upsert on (conversation_id, turn_range_end): a changed budget_key
+        // overwrites the stale entry instead of leaving it to be served.
+        conn.execute(
+            "INSERT INTO compaction_summaries (conversation_id, turn_range_end, budget_key, summary_text, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT(conversation_id, turn_range_end) DO UPDATE SET \
+                 budget_key = excluded.budget_key, \
+                 summary_text = excluded.summary_text, \
+                 created_at = excluded.created_at",
+            params![
+                conversation_id,
+                turn_range_end as i64,
+                budget_key,
+                summary_text,
+                now
+            ],
+        )
+        .map_err(|e| format!("db insert compaction summary error: {e}"))?;
         Ok(())
     }
 }

@@ -11,12 +11,20 @@ use crate::domain::models::ChatMessage;
 use async_trait::async_trait;
 
 /// Everything a compactor needs to decide which history to keep.
+///
+/// `conversation_id` and `turn_range_end` are the cache coordinates of this
+/// compaction: a repeated turn must be able to reuse a stored summary instead
+/// of asking the summarizer again. Both are additive keys — `None`/`0` means
+/// "no cache coordinate available", which is the behaviour of every caller
+/// that predates the cache.
 #[derive(Debug, Clone)]
 pub struct CompactRequest {
     pub system_prompt: String,
     pub history: Vec<ChatMessage>,
     pub budget_tokens: u32,
     pub reserved_tokens: u32,
+    pub conversation_id: Option<String>,
+    pub turn_range_end: u32,
 }
 
 /// The compacted history plus an optional summary of what was dropped.

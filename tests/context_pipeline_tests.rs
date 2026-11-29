@@ -23,7 +23,7 @@ use llama_r::domain::agent::{Agent, AgentConfig};
 use llama_r::domain::models::ChatMessage;
 use llama_r::error::AppError;
 use llama_r::ports::compaction::{CompactRequest, CompactResult, ContextCompactor};
-use llama_r::ports::history::{ExportMessage, Summarizer};
+use llama_r::ports::history::{ConversationStore, ExportMessage, Summarizer};
 use llama_r::ports::model_selection::{
     ModelCandidate, ModelSelection, ModelSelectionRequest, ModelSelector, SelectionReason,
 };
@@ -107,6 +107,8 @@ fn request(history: Vec<ChatMessage>) -> CompactRequest {
         history,
         budget_tokens: 200,
         reserved_tokens: 0,
+        conversation_id: None,
+        turn_range_end: 0,
     }
 }
 
@@ -119,6 +121,8 @@ async fn noop_compactor_returns_history_unchanged() {
         history: history.clone(),
         budget_tokens: 1,
         reserved_tokens: 0,
+        conversation_id: None,
+        turn_range_end: 0,
     };
 
     let result = NoopCompactor
@@ -1097,4 +1101,265 @@ async fn caller_supplied_prompt_not_rebuilt_when_candidates_exist() {
         "the manifest's sections must not be injected over a supplied prompt"
     );
     assert_eq!(assembled.model, "cheap-model", "selection still happens");
+}
+
+// ---------------------------------------------------------------------------
+// Task 6: cached compaction summaries.
+//
+// A fake `ConversationStore` with a real in-memory cache lets us drive the same
+// assembler twice for one conversation and count how often the (expensive)
+// summarizer actually ran. All other port methods are inert — they prove the
+// default methods on `ConversationStore` keep small test factories compiling.
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct CacheStore {
+    // `(conversation_id, turn_range_end)` is the primary key, `budget_key` is
+    // stored with the summary so a changed budget invalidates the old value —
+    // the same shape as the SQLite table.
+    entries: Arc<Mutex<HashMap<(String, u32), (String, String)>>>,
+}
+
+impl CacheStore {
+    fn len(&self) -> usize {
+        self.entries.lock().expect("cache lock").len()
+    }
+}
+
+#[async_trait]
+impl ConversationStore for CacheStore {
+    async fn append_user(
+        &self,
+        conversation_id: Option<&str>,
+        _agent: &Agent,
+        _content: &str,
+    ) -> Result<String, String> {
+        Ok(conversation_id.unwrap_or("generated").to_string())
+    }
+
+    async fn append_assistant(
+        &self,
+        _conversation_id: Option<&str>,
+        _agent: &Agent,
+        _content: &str,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn maybe_summarize_and_index(
+        &self,
+        _conversation_id: Option<&str>,
+        _agent: &Agent,
+        _scope: &llama_r::domain::scope::AgentScope,
+        _rag: Option<Arc<dyn llama_r::ports::rag::RagStore>>,
+    ) -> Result<Option<llama_r::ports::history::ConversationSummary>, String> {
+        Ok(None)
+    }
+
+    async fn append_tool_event(
+        &self,
+        _conversation_id: &str,
+        _tool_name: &str,
+        _success: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn get_history(
+        &self,
+        _conversation_id: &str,
+        _limit: usize,
+    ) -> Result<Vec<ChatMessage>, String> {
+        Ok(Vec::new())
+    }
+
+    async fn list_conversations(
+        &self,
+        _agent_qualified_id: &str,
+        _page: usize,
+        _page_size: usize,
+    ) -> Result<Vec<llama_r::ports::history::ConversationRecord>, String> {
+        Ok(Vec::new())
+    }
+
+    async fn get_conversation(
+        &self,
+        _conversation_id: &str,
+    ) -> Result<Option<llama_r::ports::history::ConversationRecord>, String> {
+        Ok(None)
+    }
+
+    async fn delete_conversation(&self, _conversation_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn export_conversation(
+        &self,
+        _conversation_id: &str,
+    ) -> Result<llama_r::ports::history::ConversationExport, String> {
+        Err("the fake store has no exports".to_string())
+    }
+
+    async fn purge_old_conversations(
+        &self,
+        _retention_days: u32,
+        _per_agent_days: Option<&HashMap<String, u32>>,
+    ) -> Result<u64, String> {
+        Ok(0)
+    }
+
+    async fn get_compaction_summary(
+        &self,
+        conversation_id: &str,
+        turn_range_end: u32,
+        budget_key: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(self
+            .entries
+            .lock()
+            .expect("cache lock")
+            .get(&(conversation_id.to_string(), turn_range_end))
+            .filter(|(stored_key, _)| stored_key == budget_key)
+            .map(|(_, summary)| summary.clone()))
+    }
+
+    async fn put_compaction_summary(
+        &self,
+        conversation_id: &str,
+        turn_range_end: u32,
+        budget_key: &str,
+        summary_text: &str,
+    ) -> Result<(), String> {
+        self.entries.lock().expect("cache lock").insert(
+            (conversation_id.to_string(), turn_range_end),
+            (budget_key.to_string(), summary_text.to_string()),
+        );
+        Ok(())
+    }
+}
+
+fn cached_assembler(
+    store: Arc<CacheStore>,
+    compactor: Arc<dyn ContextCompactor>,
+    conversation_id: &str,
+    turn_range_end: u32,
+) -> ContextAssembler {
+    default_assembler(compactor).with_compaction_cache(
+        Some(store as Arc<dyn ConversationStore>),
+        Some(conversation_id.to_string()),
+        turn_range_end,
+    )
+}
+
+#[tokio::test]
+async fn repeated_turn_range_reuses_the_cached_summary_without_resummarizing() {
+    let store = Arc::new(CacheStore::default());
+    let summarizer = Arc::new(FakeSummarizer::ok("resumen cacheado"));
+    let compactor = Arc::new(SummarizingCompactor::new(summarizer.clone()));
+    let assembler = cached_assembler(store.clone(), compactor, "conv-1", 6);
+    let subject = agent(config_with_budget(200));
+    let catalog = capabilities(Some(200));
+
+    let first = assembler
+        .assemble(
+            &subject,
+            &catalog,
+            long_history(),
+            "current-model".to_string(),
+        )
+        .await
+        .expect("first assembly");
+    let second = assembler
+        .assemble(
+            &subject,
+            &catalog,
+            long_history(),
+            "current-model".to_string(),
+        )
+        .await
+        .expect("second assembly");
+
+    assert_eq!(first.context.memory.as_deref(), Some("resumen cacheado"));
+    assert_eq!(
+        second.context.memory.as_deref(),
+        Some("resumen cacheado"),
+        "the cached memory must be injected on the repeat turn"
+    );
+    assert_eq!(
+        summarizer.captured().len(),
+        1,
+        "the second turn with the same key must not re-run the expensive summarizer"
+    );
+    assert_eq!(
+        store.len(),
+        1,
+        "one cache entry for one (cid, turn_range_end)"
+    );
+}
+
+#[tokio::test]
+async fn a_new_turn_range_recomputes_the_summary() {
+    let store = Arc::new(CacheStore::default());
+    let summarizer = Arc::new(FakeSummarizer::ok("resumen por turno"));
+    let subject = agent(config_with_budget(200));
+    let catalog = capabilities(Some(200));
+
+    for turn_range_end in [6, 7] {
+        cached_assembler(
+            store.clone(),
+            Arc::new(SummarizingCompactor::new(summarizer.clone())),
+            "conv-1",
+            turn_range_end,
+        )
+        .assemble(
+            &subject,
+            &catalog,
+            long_history(),
+            "current-model".to_string(),
+        )
+        .await
+        .expect("assembly");
+    }
+
+    assert_eq!(
+        summarizer.captured().len(),
+        2,
+        "a different turn range is a different compaction, not a cache hit"
+    );
+    assert_eq!(store.len(), 2);
+}
+
+#[tokio::test]
+async fn a_changed_budget_invalidates_the_cached_summary() {
+    let store = Arc::new(CacheStore::default());
+    let summarizer = Arc::new(FakeSummarizer::ok("resumen por presupuesto"));
+    let subject = agent(config_with_budget(300));
+
+    for budget in [200, 230] {
+        cached_assembler(
+            store.clone(),
+            Arc::new(SummarizingCompactor::new(summarizer.clone())),
+            "conv-1",
+            6,
+        )
+        .assemble(
+            &subject,
+            &capabilities(Some(budget)),
+            long_history(),
+            "current-model".to_string(),
+        )
+        .await
+        .expect("assembly");
+    }
+
+    assert_eq!(
+        summarizer.captured().len(),
+        2,
+        "a changed budget key must invalidate the cached summary"
+    );
+    assert_eq!(
+        store.len(),
+        1,
+        "the new budget overwrites the stale summary at the same turn range"
+    );
 }

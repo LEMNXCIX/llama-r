@@ -181,6 +181,37 @@ pub trait ConversationStore: Send + Sync {
         retention_days: u32,
         per_agent_days: Option<&HashMap<String, u32>>,
     ) -> Result<u64, String>;
+
+    /// Cached context-compaction summary for one `(conversation, turn range)`.
+    ///
+    /// `budget_key` is the third coordinate: a stored value is served only when
+    /// its budget/reserved key still matches, so a changed context window cannot
+    /// silently reuse a summary produced under a different budget. The default
+    /// is a permanent miss — test factories and stores that do not persist a
+    /// cache keep their old behaviour without implementing a new method.
+    async fn get_compaction_summary(
+        &self,
+        _conversation_id: &str,
+        _turn_range_end: u32,
+        _budget_key: &str,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    /// Store (or replace) a context-compaction summary for this turn range.
+    ///
+    /// This is a different keyspace from `summaries`: those are the
+    /// continuous-learning summaries indexed in RAG; these are cheap cache
+    /// entries for the active-context compactor. Default is a no-op.
+    async fn put_compaction_summary(
+        &self,
+        _conversation_id: &str,
+        _turn_range_end: u32,
+        _budget_key: &str,
+        _summary_text: &str,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
