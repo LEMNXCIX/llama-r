@@ -1950,6 +1950,14 @@ pub fn mcp_reload_callback(
     Arc::new(move || reload_mcp_configs_for_state(&registry, &dir, &state))
 }
 
+/// Maximum encoded/decoded size of one gRPC message (2 MiB). The limit lives
+/// on the generated service in tonic 0.14 — `Server::builder()` has no
+/// `max_decoding_message_size`. Every RPC on `LlamaGatewayServer` shares it,
+/// including `ConnectMcp`: its bidirectional frames carry JSON-RPC payloads,
+/// so an oversized frame is refused during decoding (tonic 0.14 returns
+/// `Code::OutOfRange`) before any RPC handler runs.
+const GRPC_MESSAGE_LIMIT: usize = 2 * 1024 * 1024;
+
 pub fn start_grpc_server(runtime: &Runtime) -> tokio::task::JoinHandle<()> {
     let state = runtime.state.clone();
     let grpc_addr = runtime.grpc_addr;
@@ -1957,7 +1965,11 @@ pub fn start_grpc_server(runtime: &Runtime) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         state.grpc_running.store(true, Ordering::SeqCst);
         let serve_result = TonicServer::builder()
-            .add_service(LlamaGatewayServer::new(grpc_service))
+            .add_service(
+                LlamaGatewayServer::new(grpc_service)
+                    .max_decoding_message_size(GRPC_MESSAGE_LIMIT)
+                    .max_encoding_message_size(GRPC_MESSAGE_LIMIT),
+            )
             .serve_with_shutdown(grpc_addr, shutdown_signal())
             .await;
         state.grpc_running.store(false, Ordering::SeqCst);
