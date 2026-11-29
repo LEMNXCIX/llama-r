@@ -1447,3 +1447,267 @@ async fn summarize_uses_none_when_append_failed() {
         "no row was persisted, so no id may reach summarization"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Fase 10-D3 Task 1: bounded history reads and clamped pagination.
+// ---------------------------------------------------------------------------
+
+fn seed_conversation_row(db_path: &std::path::Path, id: &str, agent_qid: &str, updated_at: i64) {
+    let conn = rusqlite::Connection::open(db_path).unwrap();
+    conn.execute(
+        "INSERT INTO conversations (id, agent_qualified_id, project_id, agent_id, turn_count, created_at, updated_at) \
+         VALUES (?1, ?2, 'proj', 'agent-a', 1, ?3, ?3)",
+        rusqlite::params![id, agent_qid, updated_at],
+    )
+    .unwrap();
+}
+
+/// Deterministic rows: distinct `created_at` values so the chronological order
+/// is unambiguous, and content naming the insertion index.
+fn seed_messages(db_path: &std::path::Path, conversation_id: &str, count: usize) {
+    let mut conn = rusqlite::Connection::open(db_path).unwrap();
+    let tx = conn.transaction().unwrap();
+    for i in 0..count {
+        tx.execute(
+            "INSERT INTO messages (id, conversation_id, role, content, created_at) \
+             VALUES (?1, ?2, 'user', ?3, ?4)",
+            rusqlite::params![
+                format!("{conversation_id}-m{i}"),
+                conversation_id,
+                format!("msg-{i:03}"),
+                1_700_000_000i64 + i as i64,
+            ],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_get_history_limits_rows_and_keeps_chronological_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history_limit.db");
+    let store = SqliteConversationStore::open(&db, "http://127.0.0.1:1", "m").unwrap();
+    seed_conversation_row(&db, "conv-100", "proj/agent-a", 1_700_000_100);
+    seed_messages(&db, "conv-100", 100);
+
+    let history = store.get_history("conv-100", 5).await.unwrap();
+    let contents: Vec<&str> = history.iter().map(|m| m.content.as_str()).collect();
+    assert_eq!(
+        contents,
+        ["msg-095", "msg-096", "msg-097", "msg-098", "msg-099"],
+        "the last five rows must be returned in chronological order"
+    );
+    assert!(history.iter().all(|m| m.role == "user"));
+}
+
+#[tokio::test]
+async fn sqlite_list_conversations_clamps_size_and_saturates_offset() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("pagination.db");
+    let store = SqliteConversationStore::open(&db, "http://127.0.0.1:1", "m").unwrap();
+    for i in 0..210 {
+        seed_conversation_row(
+            &db,
+            &format!("conv-{i:03}"),
+            "proj/agent-a",
+            1_700_000_000i64 + i as i64,
+        );
+    }
+
+    let clamped = store
+        .list_conversations("proj/agent-a", 0, 10_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        clamped.len(),
+        200,
+        "an unbounded page size must be clamped to 200 at the store"
+    );
+
+    let beyond = store
+        .list_conversations("proj/agent-a", usize::MAX, 10)
+        .await
+        .unwrap();
+    assert!(
+        beyond.is_empty(),
+        "a huge page must saturate to an empty page, not overflow"
+    );
+
+    let minimum = store
+        .list_conversations("proj/agent-a", 0, 0)
+        .await
+        .unwrap();
+    assert_eq!(minimum.len(), 1, "a zero page size means one row");
+}
+
+/// A real store in an otherwise minimal `AppState`, so the handlers are driven
+/// through the same extractors they use in production (without the admin
+/// middleware, which is tested elsewhere).
+fn history_state(store: Arc<dyn ConversationStore>) -> Arc<AppState> {
+    let registry = Arc::new(AgentRegistry::new());
+    let mut stack = ProviderStack::new(Arc::new(StubProvider), "fallback-model".to_string());
+    stack.agent_runtime = Some(Arc::new(AgentRuntime {
+        registry: registry.clone(),
+        engine: Arc::new(FixedEngine {
+            text: "hello from engine".into(),
+        }),
+        history: Some(store.clone()),
+        rag: None,
+        enricher: Arc::new(ContextEnricher::new(
+            Arc::new(ContextStore::new()),
+            Arc::new(SkillManager::new()),
+            "fallback-model".into(),
+            Arc::new(ProviderRegistry::default()),
+            ProviderKind::Ollama,
+        )),
+        compactor: Arc::new(NoopCompactor),
+        selector: Arc::new(llama_r::adapters::context::CurrentModelSelector),
+    }));
+
+    Arc::new(AppState {
+        config: RwLock::new(llama_r::config::Config::default()),
+        services: Arc::new(TokioRwLock::new(Arc::new(stack))),
+        agent_registry: registry,
+        skill_manager: Arc::new(SkillManager::new()),
+        context_store: Arc::new(ContextStore::new()),
+        context_enricher: Mutex::new(Arc::new(ContextEnricher::new(
+            Arc::new(ContextStore::new()),
+            Arc::new(SkillManager::new()),
+            "fallback-model".into(),
+            Arc::new(ProviderRegistry::default()),
+            ProviderKind::Ollama,
+        ))),
+        metrics: Arc::new(TokenMetrics::new()),
+        observability: Arc::new(AppObservability::new()),
+        api_running: false.into(),
+        grpc_running: false.into(),
+        logs: Arc::new(Mutex::new(VecDeque::new())),
+        known_mcp_servers: RwLock::new(Vec::new()),
+        mcp_registry: Arc::new(StaticMcpRegistry::new()),
+        history_store: Some(store),
+        router_config: RwLock::new(Arc::new(RouterConfig::default())),
+        router_healthy: false.into(),
+        approval_gate: Arc::new(ApprovalGate::default()),
+        auto_decider: RwLock::new(None),
+        compactor: Arc::new(NoopCompactor),
+        selector: RwLock::new(Arc::new(llama_r::adapters::context::CurrentModelSelector)),
+        execution_store: Arc::new(NoOpExecutionStore),
+        delegator: std::sync::OnceLock::new(),
+        channel_verifier: Arc::new(llama_r::adapters::channel::HmacSha256Verifier),
+        exporter: Arc::new(llama_r::adapters::telemetry::NoopExporter),
+    })
+}
+
+#[tokio::test]
+async fn messages_endpoint_returns_bounded_chronological_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("messages_endpoint.db");
+    let store = SqliteConversationStore::open(&db, "http://127.0.0.1:1", "m").unwrap();
+    seed_conversation_row(&db, "conv-endpoint", "proj/agent-a", 1_700_000_000);
+    seed_messages(&db, "conv-endpoint", 250);
+    seed_conversation_row(&db, "conv-small", "proj/agent-a", 1_700_000_001);
+    seed_messages(&db, "conv-small", 5);
+
+    let state = history_state(Arc::new(store));
+    let app = Router::new()
+        .route(
+            "/api/conversations/:id/messages",
+            axum::routing::get(llama_r::api::history_api::get_conversation_messages_handler),
+        )
+        .with_state(state);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/conversations/conv-endpoint/messages")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    let messages = body.as_array().expect("JSON array of messages");
+    assert_eq!(
+        messages.len(),
+        200,
+        "the messages endpoint must never dump an unbounded history: {body}"
+    );
+    assert_eq!(messages[0]["content"], "msg-050");
+    assert_eq!(messages[199]["content"], "msg-249");
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/conversations/conv-small/messages")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(
+        body.as_array().unwrap().len(),
+        5,
+        "small histories unchanged"
+    );
+}
+
+#[tokio::test]
+async fn conversations_endpoint_clamps_page_size_and_saturates_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("listing_endpoint.db");
+    let store = SqliteConversationStore::open(&db, "http://127.0.0.1:1", "m").unwrap();
+    for i in 0..210 {
+        seed_conversation_row(
+            &db,
+            &format!("conv-{i:03}"),
+            "proj/agent-a",
+            1_700_000_000i64 + i as i64,
+        );
+    }
+    let state = history_state(Arc::new(store));
+    let app = Router::new()
+        .route(
+            "/api/conversations",
+            axum::routing::get(llama_r::api::history_api::list_conversations_handler),
+        )
+        .with_state(state);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/conversations?project_id=proj&agent_id=agent-a&page_size=10000")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(
+        body.as_array().unwrap().len(),
+        200,
+        "the listing endpoint must clamp page_size to 200"
+    );
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/conversations?project_id=proj&agent_id=agent-a&page=18446744073709551615&page_size=10")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert!(
+        body.as_array().unwrap().is_empty(),
+        "a huge page index must be an empty page, not a panic: {body}"
+    );
+}

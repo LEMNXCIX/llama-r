@@ -9,6 +9,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Bound used by `get_history` when the caller passes `limit = 0`.
+///
+/// Zero is the legacy "no limit supplied" spelling, not "load the whole
+/// thread": a long conversation must never be materialized in full. Callers
+/// that want a different bound pass it explicitly.
+pub const HISTORY_DEFAULT_LIMIT: usize = 200;
+
+/// Page size used when a conversation listing omits `page_size`.
+pub const CONVERSATIONS_PAGE_SIZE_DEFAULT: usize = 20;
+
+/// Upper bound for a conversation listing's `page_size`.
+pub const CONVERSATIONS_PAGE_SIZE_MAX: usize = 200;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversationSummary {
     pub conversation_id: String,
@@ -126,6 +139,9 @@ pub trait ConversationStore: Send + Sync {
     ) -> Result<(), String>;
 
     /// Returns the N most recent messages for a conversation, ordered ASC.
+    ///
+    /// `limit = 0` means [`HISTORY_DEFAULT_LIMIT`] (a bounded default), never
+    /// an unbounded read of the whole thread.
     async fn get_history(
         &self,
         conversation_id: &str,

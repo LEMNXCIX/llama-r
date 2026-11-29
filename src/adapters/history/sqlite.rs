@@ -6,7 +6,7 @@ use crate::domain::models::ChatMessage;
 use crate::domain::scope::AgentScope;
 use crate::ports::history::{
     ConversationExport, ConversationRecord, ConversationStore, ConversationSummary, ExportMessage,
-    ExportSummary, Summarizer,
+    ExportSummary, Summarizer, CONVERSATIONS_PAGE_SIZE_MAX, HISTORY_DEFAULT_LIMIT,
 };
 use crate::ports::rag::{RagStore, RagUpsert};
 use async_trait::async_trait;
@@ -298,12 +298,25 @@ impl ConversationStore for SqliteConversationStore {
             .lock()
             .map_err(|e| format!("lock poisoned: {e}"))?;
 
+        // `0` is the legacy "no bound supplied" spelling; it must not turn
+        // into an unbounded read of a long thread. `rowid` breaks timestamp
+        // ties so the reversed rows stay in insertion order.
+        let effective_limit = if limit == 0 {
+            HISTORY_DEFAULT_LIMIT
+        } else {
+            limit.max(1)
+        };
+        let sql_limit = i64::try_from(effective_limit).unwrap_or(i64::MAX);
+
         let mut stmt = conn
-            .prepare("SELECT role, content FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC")
+            .prepare(
+                "SELECT role, content FROM messages WHERE conversation_id = ?1 \
+                 ORDER BY created_at DESC, rowid DESC LIMIT ?2",
+            )
             .map_err(|e| format!("db prepare error: {e}"))?;
 
         let rows = stmt
-            .query_map(params![conversation_id], |row| {
+            .query_map(params![conversation_id, sql_limit], |row| {
                 Ok(ChatMessage {
                     role: row.get(0)?,
                     content: row.get(1)?,
@@ -316,10 +329,8 @@ impl ConversationStore for SqliteConversationStore {
             msgs.push(r.map_err(|e| format!("db row read error: {e}"))?);
         }
 
-        if limit > 0 && msgs.len() > limit {
-            let start = msgs.len() - limit;
-            msgs = msgs.split_off(start);
-        }
+        // SQL returned newest-first; callers expect chronological order.
+        msgs.reverse();
 
         Ok(msgs)
     }
@@ -335,8 +346,11 @@ impl ConversationStore for SqliteConversationStore {
             .lock()
             .map_err(|e| format!("lock poisoned: {e}"))?;
 
-        let limit = page_size.max(1);
-        let offset = page * limit;
+        let size = page_size.clamp(1, CONVERSATIONS_PAGE_SIZE_MAX);
+        let offset = page.saturating_mul(size);
+        // A hostile `page` must not wrap in `usize` or overflow the i64 param.
+        let sql_size = i64::try_from(size).unwrap_or(i64::MAX);
+        let sql_offset = i64::try_from(offset).unwrap_or(i64::MAX);
 
         let mut stmt = conn
             .prepare(
@@ -346,20 +360,17 @@ impl ConversationStore for SqliteConversationStore {
             .map_err(|e| format!("db prepare error: {e}"))?;
 
         let rows = stmt
-            .query_map(
-                params![agent_qualified_id, limit as i64, offset as i64],
-                |row| {
-                    Ok(ConversationRecord {
-                        id: row.get(0)?,
-                        agent_qualified_id: row.get(1)?,
-                        project_id: row.get(2)?,
-                        agent_id: row.get(3)?,
-                        turn_count: row.get(4)?,
-                        created_at: row.get(5)?,
-                        updated_at: row.get(6)?,
-                    })
-                },
-            )
+            .query_map(params![agent_qualified_id, sql_size, sql_offset], |row| {
+                Ok(ConversationRecord {
+                    id: row.get(0)?,
+                    agent_qualified_id: row.get(1)?,
+                    project_id: row.get(2)?,
+                    agent_id: row.get(3)?,
+                    turn_count: row.get(4)?,
+                    created_at: row.get(5)?,
+                    updated_at: row.get(6)?,
+                })
+            })
             .map_err(|e| format!("db query map error: {e}"))?;
 
         let mut records = Vec::new();

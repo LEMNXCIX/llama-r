@@ -2,6 +2,9 @@
 
 use crate::api::handlers::AppState;
 use crate::error::AppError;
+use crate::ports::history::{
+    CONVERSATIONS_PAGE_SIZE_DEFAULT, CONVERSATIONS_PAGE_SIZE_MAX, HISTORY_DEFAULT_LIMIT,
+};
 use axum::{
     extract::{Path, Query, State},
     response::IntoResponse,
@@ -26,7 +29,7 @@ pub struct ListConversationsParams {
         ("project_id" = Option<String>, Query, description = "Filter by project ID"),
         ("agent_id" = Option<String>, Query, description = "Filter by agent ID"),
         ("page" = Option<usize>, Query, description = "Page index (0-based)"),
-        ("page_size" = Option<usize>, Query, description = "Page size (default 20)")
+        ("page_size" = Option<usize>, Query, description = "Page size (default 20, clamped to 1..=200)")
     ),
     responses(
         (status = 200, description = "List of agent conversations"),
@@ -55,12 +58,16 @@ pub async fn list_conversations_handler(
         (None, None) => return Ok(Json(Vec::new())),
     };
 
+    // Clamp at the edge as well as in the store: no query parameter may ask
+    // for an unbounded page, and a huge index must not overflow the offset.
+    let size = params
+        .page_size
+        .unwrap_or(CONVERSATIONS_PAGE_SIZE_DEFAULT)
+        .clamp(1, CONVERSATIONS_PAGE_SIZE_MAX);
+    let page = params.page.unwrap_or(0).min(usize::MAX / size);
+
     let records = history
-        .list_conversations(
-            &agent_qid,
-            params.page.unwrap_or(0),
-            params.page_size.unwrap_or(20),
-        )
+        .list_conversations(&agent_qid, page, size)
         .await
         .map_err(AppError::Runtime)?;
 
@@ -120,8 +127,9 @@ pub async fn get_conversation_messages_handler(
         .map_err(AppError::Runtime)?
         .ok_or_else(|| AppError::NotFound(format!("Conversation '{id}' not found")))?;
 
+    // An explicit bound: the listing must never materialize an entire thread.
     let messages = history
-        .get_history(&id, 0)
+        .get_history(&id, HISTORY_DEFAULT_LIMIT)
         .await
         .map_err(AppError::Runtime)?;
 
