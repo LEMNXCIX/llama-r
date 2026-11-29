@@ -332,7 +332,7 @@ use llama_r::api::execution_api::get_execution;
 use llama_r::api::handlers::AppState;
 use llama_r::api::observability::AppObservability;
 use llama_r::api::webhook_api::webhook;
-use llama_r::config::ProviderKind;
+use llama_r::config::{ProviderKind, MAX_CONCURRENT_TURNS};
 use llama_r::context::analyzer::ContextEnricher;
 use llama_r::context::store::ContextStore;
 use llama_r::domain::agent::{Agent, AgentConfig};
@@ -355,7 +355,7 @@ use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
 use std::sync::{OnceLock, RwLock};
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::sync::RwLock as TokioRwLock;
+use tokio::sync::{RwLock as TokioRwLock, Semaphore};
 use tower::ServiceExt;
 
 /// Env vars are process-wide, so the webhook tests that point `LLAMA_R_DIR` at a
@@ -592,6 +592,7 @@ async fn world_with_verifier(
         delegator: OnceLock::new(),
         channel_verifier: verifier,
         exporter: Arc::new(llama_r::adapters::telemetry::NoopExporter),
+        turn_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_TURNS)),
     });
     let app = Router::new()
         .route("/api/webhooks/:channel", post(webhook))

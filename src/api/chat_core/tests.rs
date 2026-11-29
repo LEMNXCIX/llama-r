@@ -5,7 +5,7 @@ use crate::adapters::mcp::StaticMcpRegistry;
 use crate::api::handlers::AppState;
 use crate::api::observability::AppObservability;
 use crate::api::route_resolution::AgentSelection;
-use crate::config::ProviderKind;
+use crate::config::{ProviderKind, MAX_CONCURRENT_TURNS};
 use crate::context::analyzer::ContextEnricher;
 use crate::context::store::{ContextStore, ProjectContext};
 use crate::domain::agent::{AgentConfig, OptimizeConfig};
@@ -31,7 +31,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use tempfile::TempDir;
-use tokio::sync::{mpsc, RwLock as TokioRwLock};
+use tokio::sync::{mpsc, RwLock as TokioRwLock, Semaphore};
 use tokio_stream::{Stream, StreamExt};
 
 struct FakeEngine {
@@ -302,6 +302,7 @@ fn test_state_inner(
         delegator: OnceLock::new(),
         channel_verifier: Arc::new(crate::adapters::channel::HmacSha256Verifier),
         exporter: Arc::new(crate::adapters::telemetry::NoopExporter),
+        turn_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_TURNS)),
     });
     (temp_dir, state)
 }

@@ -30,7 +30,7 @@ use axum::{extract::State, response::IntoResponse, Json};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use tokio::sync::{oneshot, RwLock as TokioRwLock};
+use tokio::sync::{oneshot, RwLock as TokioRwLock, Semaphore};
 use uuid::Uuid;
 
 use crate::ports::compaction::ContextCompactor;
@@ -128,6 +128,13 @@ pub struct AppState {
     /// execution store it lives outside the hot-swapped `ProviderStack`: a
     /// settings Apply rebuilds companions but must not change telemetry wiring.
     pub exporter: Arc<dyn TraceExporter>,
+    /// Bounds the two fire-and-forget turn surfaces (async webhooks and parked
+    /// non-streaming chats). An owned permit is acquired in the handler BEFORE
+    /// `tokio::spawn` and held by the task until the turn ends — including the
+    /// whole wait for a human decision. Built once at boot and deliberately not
+    /// part of the hot-swapped `ProviderStack`: applying settings must never
+    /// change the cap or silently drop a waiter's place in the queue.
+    pub turn_semaphore: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -406,10 +413,21 @@ pub async fn chat(
             let agent = selection.agent_id.map(str::to_string);
             let conversation = selection.conversation_id.map(str::to_string);
             let debug = selection.debug;
+            // Acquire BEFORE spawning: this is the backpressure point. The
+            // permit stays with the task until the turn ends, so a parked turn
+            // occupies one of the MAX_CONCURRENT_TURNS slots until a human
+            // decides; a full semaphore makes the handler wait here rather
+            // than spawning an untracked turn. A closed semaphore is a runtime
+            // error — a waiter must never proceed without a permit.
+            let permit = Arc::clone(&state.turn_semaphore)
+                .acquire_owned()
+                .await
+                .map_err(|_| AppError::Runtime("turn semaphore closed".into()))?;
             // The resolved selection is owned by this task and borrowed only
             // for the call below, so the agent that runs is the one whose
             // approval policy was just checked — with no second resolution.
             tokio::spawn(async move {
+                let _permit = permit;
                 let owned = AgentSelection {
                     project_id: project.as_deref(),
                     agent_id: agent.as_deref(),

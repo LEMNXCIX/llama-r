@@ -686,7 +686,7 @@ use llama_r::adapters::execution::NoOpExecutionStore;
 use llama_r::adapters::mcp::StaticMcpRegistry;
 use llama_r::api::handlers::{chat, AppState};
 use llama_r::api::observability::AppObservability;
-use llama_r::config::ProviderKind;
+use llama_r::config::{ProviderKind, MAX_CONCURRENT_TURNS};
 use llama_r::context::analyzer::ContextEnricher;
 use llama_r::context::store::ContextStore;
 use llama_r::domain::models::{ChatRequest, ChatResponse, ModelInfo};
@@ -706,7 +706,7 @@ use std::collections::VecDeque;
 use std::error::Error;
 use std::pin::Pin;
 use std::sync::RwLock;
-use tokio::sync::{mpsc, RwLock as TokioRwLock};
+use tokio::sync::{mpsc, RwLock as TokioRwLock, Semaphore};
 use tokio_stream::Stream;
 use tower::ServiceExt;
 
@@ -851,6 +851,7 @@ fn chat_world(persist_history: bool) -> ChatWorld {
         delegator: std::sync::OnceLock::new(),
         channel_verifier: Arc::new(llama_r::adapters::channel::HmacSha256Verifier),
         exporter: Arc::new(llama_r::adapters::telemetry::NoopExporter),
+        turn_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_TURNS)),
     });
     ChatWorld { state, store }
 }
@@ -1596,6 +1597,7 @@ fn history_state(store: Arc<dyn ConversationStore>) -> Arc<AppState> {
         delegator: std::sync::OnceLock::new(),
         channel_verifier: Arc::new(llama_r::adapters::channel::HmacSha256Verifier),
         exporter: Arc::new(llama_r::adapters::telemetry::NoopExporter),
+        turn_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_TURNS)),
     })
 }
 

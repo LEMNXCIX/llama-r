@@ -297,7 +297,7 @@ use llama_r::api::chat_core::execute_chat;
 use llama_r::api::handlers::AppState;
 use llama_r::api::observability::AppObservability;
 use llama_r::api::route_resolution::AgentSelection;
-use llama_r::config::ProviderKind;
+use llama_r::config::{ProviderKind, MAX_CONCURRENT_TURNS};
 use llama_r::context::analyzer::ContextEnricher;
 use llama_r::context::store::ContextStore;
 use llama_r::domain::models::{ChatMessage, ChatRequest, ChatResponse, ChatStreamEvent, ModelInfo};
@@ -318,7 +318,7 @@ use std::error::Error;
 use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex as StdMutex, OnceLock, RwLock};
-use tokio::sync::RwLock as TokioRwLock;
+use tokio::sync::{RwLock as TokioRwLock, Semaphore};
 use tokio_stream::Stream;
 use uuid::Uuid;
 
@@ -562,6 +562,7 @@ fn test_state(
         delegator: OnceLock::new(),
         channel_verifier: Arc::new(llama_r::adapters::channel::HmacSha256Verifier),
         exporter: Arc::new(llama_r::adapters::telemetry::NoopExporter),
+        turn_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_TURNS)),
     })
 }
 
