@@ -1,8 +1,43 @@
-use llama_r::api::chat_core::engine_events_to_chat_stream;
+use axum::response::IntoResponse;
+use llama_r::api::chat_core::{engine_events_to_chat_stream, AppChatStream};
+use llama_r::api::sse::chat_stream_to_sse;
 use llama_r::domain::models::{ChatMessage, ChatStreamEvent};
+use llama_r::error::AppError;
 use llama_r::ports::engine::AgentRunEvent;
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
+
+fn sample_event(content: &str) -> ChatStreamEvent {
+    ChatStreamEvent {
+        model: "m".into(),
+        created_at: "t".into(),
+        message: ChatMessage {
+            role: "assistant".into(),
+            content: content.into(),
+        },
+        done: false,
+        approval: None,
+        tool: None,
+    }
+}
+
+/// Collect the fully rendered SSE body. The helper sets a 15 s keep-alive, so
+/// only explicit frames arrive before the stream ends.
+async fn sse_body_text(stream: AppChatStream) -> String {
+    let response = chat_stream_to_sse(stream).into_response();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .unwrap(),
+        "text/event-stream"
+    );
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8(body.to_vec()).unwrap()
+}
 
 #[test]
 fn chat_stream_event_without_tool_serializes_no_tool_key() {
@@ -110,4 +145,61 @@ async fn engine_events_map_tool_call_and_result_without_leaking_arguments() {
     let json = serde_json::to_string(token).unwrap();
     assert!(!json.contains("\"tool\""), "{json}");
     assert!(!json.contains("\"approval\""), "{json}");
+}
+
+#[tokio::test]
+async fn ok_events_are_plain_data_frames_for_legacy_clients() {
+    let events = vec![Ok(sample_event("hola")), Ok(sample_event("mundo"))];
+    let stream: AppChatStream = Box::pin(futures::stream::iter(events));
+    let frames = sse_body_text(stream).await;
+
+    // No custom event name: `EventSource.onmessage` (and any old SSE client)
+    // still receives every frame as the default `message` event.
+    assert!(frames.starts_with("data: "), "{frames}");
+    assert!(!frames.contains("event:"), "{frames}");
+    let lines: Vec<&str> = frames
+        .lines()
+        .filter(|line| line.starts_with("data: "))
+        .collect();
+    assert_eq!(lines.len(), 2, "{frames}");
+    for (line, expected) in lines.iter().zip(["hola", "mundo"]) {
+        let payload: ChatStreamEvent = serde_json::from_str(&line[6..]).unwrap();
+        assert_eq!(payload.message.content, expected);
+    }
+}
+
+#[tokio::test]
+async fn errors_are_named_error_events_with_typed_code_and_no_raw_args() {
+    let events = vec![Err(AppError::Validation(
+        "invalid arguments for srv__search".into(),
+    ))];
+    let stream: AppChatStream = Box::pin(futures::stream::iter(events));
+    let frames = sse_body_text(stream).await;
+
+    assert!(frames.contains("event: error\n"), "{frames}");
+    let data = frames
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .expect("error frame carries a data field");
+    let payload: serde_json::Value = serde_json::from_str(data).unwrap();
+    // The whole typed error is exactly `{code, message}` — never a raw
+    // arguments object or any other tool payload.
+    assert_eq!(payload.as_object().unwrap().len(), 2, "{payload}");
+    assert_eq!(payload["code"], "validation_error");
+    assert_eq!(
+        payload["message"],
+        "Invalid input: invalid arguments for srv__search"
+    );
+    assert!(payload.get("arguments").is_none());
+    assert!(payload.get("args").is_none());
+    assert!(!frames.contains("\"arguments\""), "{frames}");
+}
+
+#[test]
+fn sse_helper_enables_a_15_second_keep_alive() {
+    let empty: Vec<Result<ChatStreamEvent, AppError>> = Vec::new();
+    let stream: AppChatStream = Box::pin(futures::stream::iter(empty));
+    let debug = format!("{:?}", chat_stream_to_sse(stream));
+    assert!(debug.contains("keep_alive: Some"), "{debug}");
+    assert!(debug.contains("max_interval: 15s"), "{debug}");
 }

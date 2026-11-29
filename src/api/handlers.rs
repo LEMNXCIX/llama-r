@@ -5,6 +5,7 @@ use crate::api::chat_core::{
 use crate::api::mcp_api;
 use crate::api::observability::AppObservability;
 use crate::api::route_resolution::{resolve_selection, AgentSelection, ResolvedSelection};
+use crate::api::sse::chat_stream_to_sse;
 use crate::config::Config;
 use crate::context::analyzer::ContextEnricher;
 use crate::context::store::ContextStore;
@@ -25,20 +26,11 @@ use crate::services::approval::ApprovalGate;
 use crate::services::provider_stack::ProviderStack;
 use crate::services::router_config::RouterConfig;
 use crate::services::skill_manager::SkillManager;
-use axum::{
-    extract::State,
-    response::{
-        sse::{Event, Sse},
-        IntoResponse,
-    },
-    Json,
-};
+use axum::{extract::State, response::IntoResponse, Json};
 use std::collections::VecDeque;
-use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use tokio::sync::{oneshot, RwLock as TokioRwLock};
-use tokio_stream::StreamExt as _;
 use uuid::Uuid;
 
 use crate::ports::compaction::ContextCompactor;
@@ -385,16 +377,10 @@ pub async fn chat(
                 headers.insert("x-conversation-id", value);
             }
         }
-        let sse_stream = result.stream.map(|res| match res {
-            Ok(event) => match serde_json::to_string(&event) {
-                Ok(json_str) => Ok::<_, Infallible>(Event::default().data(json_str)),
-                Err(error) => Ok::<_, Infallible>(
-                    Event::default().data(format!("Serialization error: {}", error)),
-                ),
-            },
-            Err(error) => Ok::<_, Infallible>(Event::default().data(format!("Error: {}", error))),
-        });
-        Ok((headers, Sse::new(sse_stream)).into_response())
+        // Errors that happen after the first frame cannot change the HTTP
+        // status (already 200), so the helper emits them as `event: error`
+        // frames and emits a keep-alive comment every 15 s while a turn runs.
+        Ok((headers, chat_stream_to_sse(result.stream)).into_response())
     } else {
         // One resolution for the whole non-streaming path: the same
         // `ResolvedSelection` decides which agent's policy is checked below and
