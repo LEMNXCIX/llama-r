@@ -68,6 +68,19 @@ pub struct ExportSummary {
     pub created_at: i64,
 }
 
+/// One cache value for the active-context compactor.
+///
+/// Memory **and** the compacted history must be stored together: on a hit the
+/// assembler has to replay the exact suffix the compactor chose, not hand back
+/// the original (bounded) history and defeat the token budget. SQLite persists
+/// this as a single JSON blob in `summary_text`, so no schema migration is
+/// needed; a row holding plain text from before this type existed is a miss.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompactionCacheEntry {
+    pub memory: String,
+    pub history: Vec<ChatMessage>,
+}
+
 /// Turns a slice of exported messages into a short summary.
 ///
 /// The empty string is a valid, deliberate answer meaning "no summary": a
@@ -162,6 +175,18 @@ pub trait ConversationStore: Send + Sync {
         conversation_id: &str,
     ) -> Result<Option<ConversationRecord>, String>;
 
+    /// The conversation's monotonic user-turn counter, if the store has one.
+    ///
+    /// This is the cache coordinate for context compaction: the bounded
+    /// history window saturates (a 20-row read tops out at 19 prior messages),
+    /// so its length cannot distinguish one turn from the next. `turn_count`
+    /// advances on every persisted user row and never shrinks. The default
+    /// `None` lets lightweight stores and test fakes keep their old behaviour;
+    /// the assembler then disables the cache for that turn.
+    async fn conversation_turn_count(&self, _conversation_id: &str) -> Result<Option<u32>, String> {
+        Ok(None)
+    }
+
     /// Deletes a conversation and all its messages (cascade).
     async fn delete_conversation(&self, conversation_id: &str) -> Result<(), String>;
 
@@ -182,23 +207,25 @@ pub trait ConversationStore: Send + Sync {
         per_agent_days: Option<&HashMap<String, u32>>,
     ) -> Result<u64, String>;
 
-    /// Cached context-compaction summary for one `(conversation, turn range)`.
+    /// Cached context-compaction value for one `(conversation, turn)`.
     ///
     /// `budget_key` is the third coordinate: a stored value is served only when
     /// its budget/reserved key still matches, so a changed context window cannot
-    /// silently reuse a summary produced under a different budget. The default
-    /// is a permanent miss — test factories and stores that do not persist a
-    /// cache keep their old behaviour without implementing a new method.
+    /// silently reuse a summary produced under a different budget. The value
+    /// carries both the memory text and the *compacted* history, because a hit
+    /// must honour the same token budget as a fresh compaction. The default is
+    /// a permanent miss — test factories and stores that do not persist a cache
+    /// keep their old behaviour without implementing a new method.
     async fn get_compaction_summary(
         &self,
         _conversation_id: &str,
         _turn_range_end: u32,
         _budget_key: &str,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<CompactionCacheEntry>, String> {
         Ok(None)
     }
 
-    /// Store (or replace) a context-compaction summary for this turn range.
+    /// Store (or replace) a context-compaction value for this turn.
     ///
     /// This is a different keyspace from `summaries`: those are the
     /// continuous-learning summaries indexed in RAG; these are cheap cache
@@ -208,7 +235,7 @@ pub trait ConversationStore: Send + Sync {
         _conversation_id: &str,
         _turn_range_end: u32,
         _budget_key: &str,
-        _summary_text: &str,
+        _entry: &CompactionCacheEntry,
     ) -> Result<(), String> {
         Ok(())
     }
@@ -318,5 +345,26 @@ mod tests {
     fn summarizer_can_be_held_as_a_trait_object() {
         let summarizer: Arc<dyn Summarizer> = Arc::new(NoopSummarizer);
         let _ = summarizer;
+    }
+
+    #[test]
+    fn compaction_cache_entry_round_trips_memory_and_compacted_history() {
+        let entry = CompactionCacheEntry {
+            memory: "dropped old turns".to_string(),
+            history: vec![ChatMessage {
+                role: "user".to_string(),
+                content: "newest question".to_string(),
+            }],
+        };
+
+        let json = serde_json::to_string(&entry).expect("serialize");
+        let decoded: CompactionCacheEntry = serde_json::from_str(&json).expect("deserialize");
+
+        assert_eq!(decoded.memory, entry.memory);
+        assert_eq!(decoded.history[0].content, "newest question");
+        assert!(
+            serde_json::from_str::<CompactionCacheEntry>("plain text memory").is_err(),
+            "a legacy plain-text summary must not decode as a cache entry"
+        );
     }
 }

@@ -15,8 +15,8 @@ use llama_r::domain::models::ChatMessage;
 use llama_r::domain::policy::PermissionPolicy;
 use llama_r::domain::scope::{AgentScope, ToolsAllow};
 use llama_r::ports::history::{
-    ConversationExport, ConversationRecord, ConversationStore, ConversationSummary, ExportMessage,
-    ExportSummary, Summarizer,
+    CompactionCacheEntry, ConversationExport, ConversationRecord, ConversationStore,
+    ConversationSummary, ExportMessage, ExportSummary, Summarizer,
 };
 use llama_r::runtime::{build_agent_retention_map, build_summarizer};
 use std::collections::{HashMap, HashSet};
@@ -1548,6 +1548,13 @@ async fn sqlite_compaction_summaries_round_trip_by_turn_range_and_budget() {
     let db = dir.path().join("compaction.db");
     let store = SqliteConversationStore::open(&db, "http://127.0.0.1:1", "m").unwrap();
     let budget = "200:512";
+    let entry = CompactionCacheEntry {
+        memory: "resumen".to_string(),
+        history: vec![ChatMessage {
+            role: "user".into(),
+            content: "pregunta reciente".into(),
+        }],
+    };
 
     assert_eq!(
         store
@@ -1559,7 +1566,7 @@ async fn sqlite_compaction_summaries_round_trip_by_turn_range_and_budget() {
     );
 
     store
-        .put_compaction_summary("conv-1", 5, budget, "resumen")
+        .put_compaction_summary("conv-1", 5, budget, &entry)
         .await
         .unwrap();
     assert_eq!(
@@ -1567,7 +1574,8 @@ async fn sqlite_compaction_summaries_round_trip_by_turn_range_and_budget() {
             .get_compaction_summary("conv-1", 5, budget)
             .await
             .unwrap(),
-        Some("resumen".to_string())
+        Some(entry.clone()),
+        "the cache must persist both the memory and the compacted history"
     );
     assert_eq!(
         store
@@ -1588,8 +1596,15 @@ async fn sqlite_compaction_summaries_round_trip_by_turn_range_and_budget() {
 
     // Upsert on the same (conversation, turn_range_end): a changed budget must
     // invalidate the old summary rather than serve it with a wrong window.
+    let other = CompactionCacheEntry {
+        memory: "otro resumen".to_string(),
+        history: vec![ChatMessage {
+            role: "assistant".into(),
+            content: "respuesta reciente".into(),
+        }],
+    };
     store
-        .put_compaction_summary("conv-1", 5, "300:512", "otro resumen")
+        .put_compaction_summary("conv-1", 5, "300:512", &other)
         .await
         .unwrap();
     assert_eq!(
@@ -1605,7 +1620,7 @@ async fn sqlite_compaction_summaries_round_trip_by_turn_range_and_budget() {
             .get_compaction_summary("conv-1", 5, "300:512")
             .await
             .unwrap(),
-        Some("otro resumen".to_string())
+        Some(other)
     );
 
     // No conversation row was created and the continuous-learning `summaries`
@@ -1786,5 +1801,86 @@ async fn conversations_endpoint_clamps_page_size_and_saturates_page() {
     assert!(
         body.as_array().unwrap().is_empty(),
         "a huge page index must be an empty page, not a panic: {body}"
+    );
+}
+
+#[tokio::test]
+async fn sqlite_conversation_turn_count_is_monotonic_per_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("turns.db");
+    let store = SqliteConversationStore::open(&db, "http://127.0.0.1:1", "m").unwrap();
+    let agent = sample_agent();
+
+    assert_eq!(
+        store.conversation_turn_count("conv-1").await.unwrap(),
+        None,
+        "an unknown conversation has no count"
+    );
+
+    let cid = store
+        .append_user(Some("conv-1"), &agent, "one")
+        .await
+        .unwrap();
+    assert_eq!(store.conversation_turn_count(&cid).await.unwrap(), Some(1));
+
+    store
+        .append_assistant(Some(&cid), &agent, "answer")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.conversation_turn_count(&cid).await.unwrap(),
+        Some(1),
+        "only user turns advance the counter"
+    );
+
+    store.append_user(Some(&cid), &agent, "two").await.unwrap();
+    assert_eq!(store.conversation_turn_count(&cid).await.unwrap(), Some(2));
+}
+
+#[tokio::test]
+async fn legacy_plain_text_compaction_summary_is_treated_as_a_miss() {
+    // A pre-fix row holds plain memory text and no compacted history. Serving
+    // it now would replay the exact bug (original history + cached memory), so
+    // it must be a miss; the next successful compaction overwrites it.
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("legacy.db");
+    let store = SqliteConversationStore::open(&db, "http://127.0.0.1:1", "m").unwrap();
+    let budget = "200:512";
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "INSERT INTO compaction_summaries (conversation_id, turn_range_end, budget_key, summary_text, created_at) \
+         VALUES ('conv-1', 5, ?1, 'texto plano anterior', 0)",
+        rusqlite::params![budget],
+    )
+    .unwrap();
+    drop(conn);
+
+    assert_eq!(
+        store
+            .get_compaction_summary("conv-1", 5, budget)
+            .await
+            .unwrap(),
+        None,
+        "a legacy summary without history cannot be replayed safely"
+    );
+
+    let entry = CompactionCacheEntry {
+        memory: "nuevo resumen".to_string(),
+        history: vec![ChatMessage {
+            role: "user".into(),
+            content: "reciente".into(),
+        }],
+    };
+    store
+        .put_compaction_summary("conv-1", 5, budget, &entry)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_compaction_summary("conv-1", 5, budget)
+            .await
+            .unwrap(),
+        Some(entry),
+        "the new-format entry replaces the legacy row"
     );
 }

@@ -14,9 +14,10 @@ use async_trait::async_trait;
 ///
 /// `conversation_id` and `turn_range_end` are the cache coordinates of this
 /// compaction: a repeated turn must be able to reuse a stored summary instead
-/// of asking the summarizer again. Both are additive keys — `None`/`0` means
-/// "no cache coordinate available", which is the behaviour of every caller
-/// that predates the cache.
+/// of asking the summarizer again. `turn_range_end` is the conversation's
+/// monotonic `turn_count` — never the bounded history length, which saturates.
+/// Both are additive keys — `None`/`0` means "no cache coordinate available",
+/// which is the behaviour of every caller that predates the cache.
 #[derive(Debug, Clone)]
 pub struct CompactRequest {
     pub system_prompt: String,

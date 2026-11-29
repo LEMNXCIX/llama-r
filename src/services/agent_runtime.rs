@@ -152,12 +152,29 @@ impl AgentRuntime {
         // The selector itself is one shared companion handle from boot/Apply.
         let relative_costs =
             crate::providers::model_costs::load_relative_costs(&crate::core::paths::get_base_dir());
-        // The turn range identifies *which* prefix of this conversation the
-        // summary covers. `history` holds prior user/assistant rows only, so
-        // its length grows as the thread grows (and saturates at the bounded
-        // `get_history` window), which is exactly the "same prefix again"
-        // signal the compaction cache needs.
-        let turn_range_end = u32::try_from(req.history.len()).unwrap_or(u32::MAX);
+        // The cache coordinate is the conversation's monotonic `turn_count`,
+        // not the length of `history`: prior messages are loaded through a
+        // bounded window (20 rows), so that length saturates at 19 and two
+        // different turns would share one summary. The counter is read *after*
+        // `append_user`, so it already names the turn being served. With no
+        // store, no conversation id, no row, or a failing read, 0 is the
+        // sentinel for "no cache this turn" (see `with_compaction_cache`).
+        let turn_range_end = match (&self.history, req.conversation_id.as_deref()) {
+            (Some(history), Some(cid)) if !cid.trim().is_empty() => {
+                match history.conversation_turn_count(cid).await {
+                    Ok(Some(count)) if count > 0 => count,
+                    Ok(_) => 0,
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "could not read the conversation turn count; compaction cache disabled"
+                        );
+                        0
+                    }
+                }
+            }
+            _ => 0,
+        };
         let assembler = ContextAssembler::new(self.enricher.clone(), self.compactor.clone())
             .with_selector(self.selector.clone(), relative_costs)
             .with_prompt_hint(req.user_message.clone())

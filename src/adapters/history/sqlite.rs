@@ -5,8 +5,9 @@ use crate::domain::agent::Agent;
 use crate::domain::models::ChatMessage;
 use crate::domain::scope::AgentScope;
 use crate::ports::history::{
-    ConversationExport, ConversationRecord, ConversationStore, ConversationSummary, ExportMessage,
-    ExportSummary, Summarizer, CONVERSATIONS_PAGE_SIZE_MAX, HISTORY_DEFAULT_LIMIT,
+    CompactionCacheEntry, ConversationExport, ConversationRecord, ConversationStore,
+    ConversationSummary, ExportMessage, ExportSummary, Summarizer, CONVERSATIONS_PAGE_SIZE_MAX,
+    HISTORY_DEFAULT_LIMIT,
 };
 use crate::ports::rag::{RagStore, RagUpsert};
 use async_trait::async_trait;
@@ -138,6 +139,8 @@ impl SqliteConversationStore {
             -- different keyspace from `summaries` (continuous learning / RAG):
             -- no agent id, no indexed flag, and no FK to `conversations`, so a
             -- cache write cannot be blocked by a missing conversation row.
+            -- `summary_text` holds a JSON `CompactionCacheEntry`: memory AND
+            -- the compacted history, so a hit honours the same budget as a miss.
             CREATE TABLE IF NOT EXISTS compaction_summaries (
                 conversation_id TEXT NOT NULL,
                 turn_range_end  INTEGER NOT NULL,
@@ -429,6 +432,21 @@ impl ConversationStore for SqliteConversationStore {
             Ok(Some(record))
         } else {
             Ok(None)
+        }
+    }
+
+    async fn conversation_turn_count(&self, conversation_id: &str) -> Result<Option<u32>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| format!("lock poisoned: {e}"))?;
+        let mut stmt = conn
+            .prepare("SELECT turn_count FROM conversations WHERE id = ?1")
+            .map_err(|e| format!("db prepare error: {e}"))?;
+        match stmt.query_row(params![conversation_id], |row| row.get::<_, u32>(0)) {
+            Ok(turns) => Ok(Some(turns)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(format!("db query error: {e}")),
         }
     }
 
@@ -743,7 +761,7 @@ impl ConversationStore for SqliteConversationStore {
         conversation_id: &str,
         turn_range_end: u32,
         budget_key: &str,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<CompactionCacheEntry>, String> {
         let conn = self
             .conn
             .lock()
@@ -757,12 +775,24 @@ impl ConversationStore for SqliteConversationStore {
         let mut rows = stmt
             .query(params![conversation_id, turn_range_end as i64, budget_key])
             .map_err(|e| format!("db query error: {e}"))?;
-        match rows.next().map_err(|e| format!("db row read error: {e}"))? {
-            Some(row) => {
-                let summary: String = row.get(0).map_err(|e| format!("db row read error: {e}"))?;
-                Ok(Some(summary))
+        let raw: Option<String> =
+            match rows.next().map_err(|e| format!("db row read error: {e}"))? {
+                Some(row) => Some(row.get(0).map_err(|e| format!("db row read error: {e}"))?),
+                None => None,
+            };
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        // The column used to hold plain memory text. Such a row has no
+        // compacted history; serving it would replay the old "original history
+        // + cached memory" bug. Treat it as a miss — the next successful
+        // compaction overwrites it with the new JSON value.
+        match serde_json::from_str::<CompactionCacheEntry>(&raw) {
+            Ok(entry) => Ok(Some(entry)),
+            Err(err) => {
+                tracing::debug!(error = %err, "ignoring a legacy compaction cache row");
+                Ok(None)
             }
-            None => Ok(None),
         }
     }
 
@@ -771,13 +801,15 @@ impl ConversationStore for SqliteConversationStore {
         conversation_id: &str,
         turn_range_end: u32,
         budget_key: &str,
-        summary_text: &str,
+        entry: &CompactionCacheEntry,
     ) -> Result<(), String> {
         let conn = self
             .conn
             .lock()
             .map_err(|e| format!("lock poisoned: {e}"))?;
         let now = chrono::Utc::now().timestamp();
+        let value = serde_json::to_string(entry)
+            .map_err(|e| format!("db serialize compaction summary error: {e}"))?;
         // Upsert on (conversation_id, turn_range_end): a changed budget_key
         // overwrites the stale entry instead of leaving it to be served.
         conn.execute(
@@ -787,13 +819,7 @@ impl ConversationStore for SqliteConversationStore {
                  budget_key = excluded.budget_key, \
                  summary_text = excluded.summary_text, \
                  created_at = excluded.created_at",
-            params![
-                conversation_id,
-                turn_range_end as i64,
-                budget_key,
-                summary_text,
-                now
-            ],
+            params![conversation_id, turn_range_end as i64, budget_key, value, now],
         )
         .map_err(|e| format!("db insert compaction summary error: {e}"))?;
         Ok(())

@@ -12,7 +12,7 @@ use crate::domain::agent::Agent;
 use crate::domain::models::ChatMessage;
 use crate::error::AppError;
 use crate::ports::compaction::{CompactRequest, CompactResult, ContextCompactor};
-use crate::ports::history::ConversationStore;
+use crate::ports::history::{CompactionCacheEntry, ConversationStore};
 use crate::ports::model_selection::{
     ModelCandidate, ModelSelectionRequest, ModelSelector, SelectionReason,
 };
@@ -43,8 +43,8 @@ pub struct ContextAssembler {
     /// request instead of the one being answered.
     prompt_hint: Option<String>,
     /// Optional compaction cache. All three coordinates must be present for a
-    /// lookup: a store without a conversation id (or a caller without a store)
-    /// keeps the old, always-compact behaviour.
+    /// lookup: a store without a conversation id (or a caller without a store,
+    /// or a zero `turn_range_end`) keeps the old, always-compact behaviour.
     compaction_store: Option<Arc<dyn ConversationStore>>,
     compaction_conversation_id: Option<String>,
     compaction_turn_range_end: Option<u32>,
@@ -86,6 +86,9 @@ impl ContextAssembler {
     /// Enable the additive compaction cache for this turn. `None` for the
     /// store means "no cache available", which is what a light build or a
     /// failed history store gets; a missing conversation id does the same.
+    /// `turn_range_end` must be the conversation's monotonic `turn_count`,
+    /// never the bounded history length (which saturates). `0` is the sentinel
+    /// for "no counter available", and disables the cache even with a store.
     pub fn with_compaction_cache(
         mut self,
         store: Option<Arc<dyn ConversationStore>>,
@@ -100,10 +103,11 @@ impl ContextAssembler {
 
     /// The three cache coordinates, or `None` when this turn is not cacheable.
     fn cache_coordinates(&self) -> Option<(&dyn ConversationStore, &str, u32)> {
+        let end = self.compaction_turn_range_end.filter(|turn| *turn > 0)?;
         Some((
             self.compaction_store.as_deref()?,
             self.compaction_conversation_id.as_deref()?,
-            self.compaction_turn_range_end?,
+            end,
         ))
     }
 
@@ -155,19 +159,19 @@ impl ContextAssembler {
             // not even consult the compactor or the cache.
             None
         } else {
-            // A cache hit avoids the expensive summarizer entirely. The cache
-            // only stores the memory text, so the original history is handed
-            // back on a hit rather than trying to reconstruct a compactor's
-            // private suffix policy here.
+            // A cache hit avoids the expensive summarizer entirely. The cached
+            // value carries both the memory and the exact compacted history;
+            // replaying the original window on a hit would ignore the budget
+            // the compactor was asked to enforce.
             let cached = match self.cache_coordinates() {
                 Some((store, conversation_id, turn_range_end)) => {
                     match store
                         .get_compaction_summary(conversation_id, turn_range_end, &budget_key)
                         .await
                     {
-                        Ok(Some(summary)) if !summary.trim().is_empty() => Some(CompactResult {
-                            memory: Some(summary),
-                            history: history.clone(),
+                        Ok(Some(entry)) if !entry.memory.trim().is_empty() => Some(CompactResult {
+                            memory: Some(entry.memory),
+                            history: entry.history,
                         }),
                         Ok(_) => None,
                         Err(err) => {
@@ -197,18 +201,24 @@ impl ContextAssembler {
                     Ok(result) => {
                         // Best effort: a cache write failure never fails a chat.
                         // Only a real summary is worth caching; an empty one
-                        // means "nothing was dropped" and must be retried.
+                        // means "nothing was dropped" and must be retried. The
+                        // compacted history goes in with it so a later hit
+                        // replays the same suffix under the same budget.
                         if let (Some((store, conversation_id, turn_range_end)), Some(summary)) =
                             (self.cache_coordinates(), result.memory.as_deref())
                         {
                             let summary = summary.trim().to_string();
                             if !summary.is_empty() {
+                                let entry = CompactionCacheEntry {
+                                    memory: summary,
+                                    history: result.history.clone(),
+                                };
                                 if let Err(err) = store
                                     .put_compaction_summary(
                                         conversation_id,
                                         turn_range_end,
                                         &budget_key,
-                                        &summary,
+                                        &entry,
                                     )
                                     .await
                                 {
