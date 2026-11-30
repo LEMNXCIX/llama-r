@@ -17,6 +17,22 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+/// Schema of the additive active-context compaction cache. The whole cache
+/// coordinate is the primary key: conversation, budget and the hash of the
+/// bounded history. There is deliberately no FK to `conversations` (a cache
+/// write must not fail because a conversation row is missing), so deletes and
+/// retention purges prune this table explicitly.
+const COMPACTION_SUMMARIES_DDL: &str = "
+    CREATE TABLE compaction_summaries (
+        conversation_id TEXT NOT NULL,
+        budget_key      TEXT NOT NULL,
+        history_hash    TEXT NOT NULL,
+        summary_text    TEXT NOT NULL,
+        created_at      INTEGER NOT NULL,
+        PRIMARY KEY (conversation_id, budget_key, history_hash)
+    );
+";
+
 pub struct SqliteConversationStore {
     // Gap-8 decision: one `std::sync::Mutex<Connection>` in WAL mode is the
     // whole concurrency story. Every store method does short, synchronous
@@ -135,23 +151,39 @@ impl SqliteConversationStore {
                 created_at      INTEGER NOT NULL
             );
 
-            -- Additive cache for the active-context compactor. Deliberately a
-            -- different keyspace from `summaries` (continuous learning / RAG):
-            -- no agent id, no indexed flag, and no FK to `conversations`, so a
-            -- cache write cannot be blocked by a missing conversation row.
-            -- `summary_text` holds a JSON `CompactionCacheEntry`: memory AND
-            -- the compacted history, so a hit honours the same budget as a miss.
-            CREATE TABLE IF NOT EXISTS compaction_summaries (
-                conversation_id TEXT NOT NULL,
-                turn_range_end  INTEGER NOT NULL,
-                budget_key      TEXT NOT NULL,
-                summary_text    TEXT NOT NULL,
-                created_at      INTEGER NOT NULL,
-                PRIMARY KEY (conversation_id, turn_range_end)
-            );
             "#,
         )
         .map_err(|e| format!("migration error: {e}"))?;
+
+        // The cache used to be keyed by a monotonic turn counter, which never
+        // hit across turns. A database created before this fix still has that
+        // table: rebuild it into the hash-keyed schema. Cache rows are
+        // disposable and the old ones carry no history hash, so dropping them
+        // is exactly "treat old rows as a miss" — no stale summary can be
+        // served from a legacy row.
+        let columns: Vec<String> = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(compaction_summaries)")
+                .map_err(|e| format!("migration pragma error: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| format!("migration pragma query error: {e}"))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("migration pragma row error: {e}"))?
+        };
+        let rebuild = !columns.is_empty() && !columns.iter().any(|name| name == "history_hash");
+        if rebuild {
+            conn.execute_batch(
+                "ALTER TABLE compaction_summaries RENAME TO compaction_summaries_legacy;",
+            )
+            .map_err(|e| format!("migration rename error: {e}"))?;
+        }
+        conn.execute_batch(COMPACTION_SUMMARIES_DDL)
+            .map_err(|e| format!("migration error: {e}"))?;
+        if rebuild {
+            conn.execute_batch("DROP TABLE compaction_summaries_legacy;")
+                .map_err(|e| format!("migration cleanup error: {e}"))?;
+        }
 
         Ok(())
     }
@@ -456,6 +488,15 @@ impl ConversationStore for SqliteConversationStore {
             .lock()
             .map_err(|e| format!("lock poisoned: {e}"))?;
 
+        // The cache has no FK (a cache write must not depend on a conversation
+        // row), so it cannot cascade: prune its rows explicitly or every
+        // deleted conversation would leave orphaned JSON blobs behind.
+        conn.execute(
+            "DELETE FROM compaction_summaries WHERE conversation_id = ?1",
+            params![conversation_id],
+        )
+        .map_err(|e| format!("db compaction cache delete error: {e}"))?;
+
         conn.execute(
             "DELETE FROM conversations WHERE id = ?1",
             params![conversation_id],
@@ -585,8 +626,15 @@ impl ConversationStore for SqliteConversationStore {
 
         // `stmt` was dropped at the end of the block above; deleting with FKs
         // ON cascades to messages, summaries and tool_events for the same turn.
+        // `compaction_summaries` has no FK by design, so its rows are pruned
+        // explicitly here as well — otherwise retention never bounds them.
         let mut deleted = 0u64;
         for id in to_delete {
+            conn.execute(
+                "DELETE FROM compaction_summaries WHERE conversation_id = ?1",
+                params![id],
+            )
+            .map_err(|e| format!("purge compaction cache error: {e}"))?;
             deleted += conn
                 .execute("DELETE FROM conversations WHERE id = ?1", params![id])
                 .map_err(|e| format!("purge db error: {e}"))? as u64;
@@ -759,7 +807,7 @@ impl ConversationStore for SqliteConversationStore {
     async fn get_compaction_summary(
         &self,
         conversation_id: &str,
-        turn_range_end: u32,
+        history_hash: &str,
         budget_key: &str,
     ) -> Result<Option<CompactionCacheEntry>, String> {
         let conn = self
@@ -769,11 +817,11 @@ impl ConversationStore for SqliteConversationStore {
         let mut stmt = conn
             .prepare(
                 "SELECT summary_text FROM compaction_summaries \
-                 WHERE conversation_id = ?1 AND turn_range_end = ?2 AND budget_key = ?3",
+                 WHERE conversation_id = ?1 AND budget_key = ?2 AND history_hash = ?3",
             )
             .map_err(|e| format!("db prepare error: {e}"))?;
         let mut rows = stmt
-            .query(params![conversation_id, turn_range_end as i64, budget_key])
+            .query(params![conversation_id, budget_key, history_hash])
             .map_err(|e| format!("db query error: {e}"))?;
         let raw: Option<String> =
             match rows.next().map_err(|e| format!("db row read error: {e}"))? {
@@ -783,10 +831,10 @@ impl ConversationStore for SqliteConversationStore {
         let Some(raw) = raw else {
             return Ok(None);
         };
-        // The column used to hold plain memory text. Such a row has no
-        // compacted history; serving it would replay the old "original history
-        // + cached memory" bug. Treat it as a miss — the next successful
-        // compaction overwrites it with the new JSON value.
+        // A row holding plain memory text (or one from the pre-hash schema)
+        // has no compacted history; serving it would replay the old "original
+        // history + cached memory" bug. Treat it as a miss — the next
+        // successful compaction overwrites it with the new JSON value.
         match serde_json::from_str::<CompactionCacheEntry>(&raw) {
             Ok(entry) => Ok(Some(entry)),
             Err(err) => {
@@ -799,7 +847,7 @@ impl ConversationStore for SqliteConversationStore {
     async fn put_compaction_summary(
         &self,
         conversation_id: &str,
-        turn_range_end: u32,
+        history_hash: &str,
         budget_key: &str,
         entry: &CompactionCacheEntry,
     ) -> Result<(), String> {
@@ -810,16 +858,15 @@ impl ConversationStore for SqliteConversationStore {
         let now = chrono::Utc::now().timestamp();
         let value = serde_json::to_string(entry)
             .map_err(|e| format!("db serialize compaction summary error: {e}"))?;
-        // Upsert on (conversation_id, turn_range_end): a changed budget_key
-        // overwrites the stale entry instead of leaving it to be served.
+        // Upsert on the whole key. Re-compacting an identical window replaces
+        // its entry; a different budget or history is a different row.
         conn.execute(
-            "INSERT INTO compaction_summaries (conversation_id, turn_range_end, budget_key, summary_text, created_at) \
+            "INSERT INTO compaction_summaries (conversation_id, budget_key, history_hash, summary_text, created_at) \
              VALUES (?1, ?2, ?3, ?4, ?5) \
-             ON CONFLICT(conversation_id, turn_range_end) DO UPDATE SET \
-                 budget_key = excluded.budget_key, \
+             ON CONFLICT(conversation_id, budget_key, history_hash) DO UPDATE SET \
                  summary_text = excluded.summary_text, \
                  created_at = excluded.created_at",
-            params![conversation_id, turn_range_end as i64, budget_key, value, now],
+            params![conversation_id, budget_key, history_hash, value, now],
         )
         .map_err(|e| format!("db insert compaction summary error: {e}"))?;
         Ok(())

@@ -177,12 +177,11 @@ pub trait ConversationStore: Send + Sync {
 
     /// The conversation's monotonic user-turn counter, if the store has one.
     ///
-    /// This is the cache coordinate for context compaction: the bounded
-    /// history window saturates (a 20-row read tops out at 19 prior messages),
-    /// so its length cannot distinguish one turn from the next. `turn_count`
-    /// advances on every persisted user row and never shrinks. The default
-    /// `None` lets lightweight stores and test fakes keep their old behaviour;
-    /// the assembler then disables the cache for that turn.
+    /// Kept as a read-only capability; it is **no longer** a compaction cache
+    /// coordinate. A counter changes on every turn, so keying the cache by it
+    /// never produced a cross-turn hit. The assembler now hashes the bounded
+    /// history itself. The default `None` lets lightweight stores and test
+    /// fakes keep their old behaviour.
     async fn conversation_turn_count(&self, _conversation_id: &str) -> Result<Option<u32>, String> {
         Ok(None)
     }
@@ -207,33 +206,37 @@ pub trait ConversationStore: Send + Sync {
         per_agent_days: Option<&HashMap<String, u32>>,
     ) -> Result<u64, String>;
 
-    /// Cached context-compaction value for one `(conversation, turn)`.
+    /// Cached context-compaction value for one window of a conversation.
     ///
-    /// `budget_key` is the third coordinate: a stored value is served only when
-    /// its budget/reserved key still matches, so a changed context window cannot
-    /// silently reuse a summary produced under a different budget. The value
-    /// carries both the memory text and the *compacted* history, because a hit
-    /// must honour the same token budget as a fresh compaction. The default is
-    /// a permanent miss — test factories and stores that do not persist a cache
+    /// The key is `(conversation_id, budget_key, history_hash)`:
+    /// `history_hash` is the deterministic hash of the exact bounded history
+    /// the assembler is about to compact, so an identical window hits and a
+    /// shifted one misses; `budget_key` prevents a changed context window from
+    /// reusing a summary produced under a different budget. The value carries
+    /// both the memory text and the *compacted* history, because a hit must
+    /// honour the same token budget as a fresh compaction. The default is a
+    /// permanent miss — test factories and stores that do not persist a cache
     /// keep their old behaviour without implementing a new method.
     async fn get_compaction_summary(
         &self,
         _conversation_id: &str,
-        _turn_range_end: u32,
+        _history_hash: &str,
         _budget_key: &str,
     ) -> Result<Option<CompactionCacheEntry>, String> {
         Ok(None)
     }
 
-    /// Store (or replace) a context-compaction value for this turn.
+    /// Store (or replace) a context-compaction value for this window.
     ///
     /// This is a different keyspace from `summaries`: those are the
     /// continuous-learning summaries indexed in RAG; these are cheap cache
-    /// entries for the active-context compactor. Default is a no-op.
+    /// entries for the active-context compactor. The store is responsible for
+    /// pruning these rows when the conversation is deleted or aged out.
+    /// Default is a no-op.
     async fn put_compaction_summary(
         &self,
         _conversation_id: &str,
-        _turn_range_end: u32,
+        _history_hash: &str,
         _budget_key: &str,
         _entry: &CompactionCacheEntry,
     ) -> Result<(), String> {

@@ -22,7 +22,7 @@ use llama_r::context::store::ContextStore;
 use llama_r::domain::agent::{Agent, AgentConfig};
 use llama_r::domain::models::ChatMessage;
 use llama_r::error::AppError;
-use llama_r::ports::compaction::{CompactRequest, CompactResult, ContextCompactor};
+use llama_r::ports::compaction::{history_hash, CompactRequest, CompactResult, ContextCompactor};
 use llama_r::ports::history::{CompactionCacheEntry, ConversationStore, ExportMessage, Summarizer};
 use llama_r::ports::model_selection::{
     ModelCandidate, ModelSelection, ModelSelectionRequest, ModelSelector, SelectionReason,
@@ -108,7 +108,7 @@ fn request(history: Vec<ChatMessage>) -> CompactRequest {
         budget_tokens: 200,
         reserved_tokens: 0,
         conversation_id: None,
-        turn_range_end: 0,
+        history_hash: String::new(),
     }
 }
 
@@ -122,7 +122,7 @@ async fn noop_compactor_returns_history_unchanged() {
         budget_tokens: 1,
         reserved_tokens: 0,
         conversation_id: None,
-        turn_range_end: 0,
+        history_hash: String::new(),
     };
 
     let result = NoopCompactor
@@ -1104,28 +1104,38 @@ async fn caller_supplied_prompt_not_rebuilt_when_candidates_exist() {
 }
 
 // ---------------------------------------------------------------------------
-// Task 6: cached compaction summaries.
+// Task 6: cached compaction summaries, keyed by the bounded history's hash.
 //
 // A fake `ConversationStore` with a real in-memory cache lets us drive the same
 // assembler twice for one conversation and count how often the (expensive)
-// summarizer actually ran. All other port methods are inert — they prove the
-// default methods on `ConversationStore` keep small test factories compiling.
+// summarizer actually ran. The fake mirrors SQLite's primary key:
+// (conversation, budget_key, hash of the bounded history). All other port
+// methods are inert — the default bodies keep small test factories compiling.
 // ---------------------------------------------------------------------------
 
-type CacheKey = (String, u32);
-type CacheValue = (String, CompactionCacheEntry);
+type CacheKey = (String, String, String);
+type CacheValue = CompactionCacheEntry;
 
 #[derive(Default)]
 struct CacheStore {
-    // `(conversation_id, turn_range_end)` is the primary key, `budget_key` is
-    // stored with the summary so a changed budget invalidates the old value —
-    // the same shape as the SQLite table.
     entries: Arc<Mutex<HashMap<CacheKey, CacheValue>>>,
 }
 
 impl CacheStore {
     fn len(&self) -> usize {
         self.entries.lock().expect("cache lock").len()
+    }
+
+    fn entry(&self, conversation_id: &str, hash: &str, budget: &str) -> Option<CacheValue> {
+        self.entries
+            .lock()
+            .expect("cache lock")
+            .get(&(
+                conversation_id.to_string(),
+                budget.to_string(),
+                hash.to_string(),
+            ))
+            .cloned()
     }
 }
 
@@ -1214,28 +1224,26 @@ impl ConversationStore for CacheStore {
     async fn get_compaction_summary(
         &self,
         conversation_id: &str,
-        turn_range_end: u32,
+        history_hash: &str,
         budget_key: &str,
     ) -> Result<Option<CompactionCacheEntry>, String> {
-        Ok(self
-            .entries
-            .lock()
-            .expect("cache lock")
-            .get(&(conversation_id.to_string(), turn_range_end))
-            .filter(|(stored_key, _)| stored_key == budget_key)
-            .map(|(_, entry)| entry.clone()))
+        Ok(self.entry(conversation_id, history_hash, budget_key))
     }
 
     async fn put_compaction_summary(
         &self,
         conversation_id: &str,
-        turn_range_end: u32,
+        history_hash: &str,
         budget_key: &str,
         entry: &CompactionCacheEntry,
     ) -> Result<(), String> {
         self.entries.lock().expect("cache lock").insert(
-            (conversation_id.to_string(), turn_range_end),
-            (budget_key.to_string(), entry.clone()),
+            (
+                conversation_id.to_string(),
+                budget_key.to_string(),
+                history_hash.to_string(),
+            ),
+            entry.clone(),
         );
         Ok(())
     }
@@ -1245,40 +1253,60 @@ fn cached_assembler(
     store: Arc<CacheStore>,
     compactor: Arc<dyn ContextCompactor>,
     conversation_id: &str,
-    turn_range_end: u32,
 ) -> ContextAssembler {
     default_assembler(compactor).with_compaction_cache(
         Some(store as Arc<dyn ConversationStore>),
         Some(conversation_id.to_string()),
-        turn_range_end,
     )
 }
 
+/// Mirrors the assembler's invalidation key without hardcoding the reserved
+/// allowance (which lives in `context::active`).
+fn budget_key(budget_tokens: u32) -> String {
+    format!("{budget_tokens}:{DEFAULT_RESERVED_TOKENS}")
+}
+
+#[test]
+fn the_window_hash_is_stable_and_content_addressed() {
+    let window = long_history();
+    let mut shifted = window[1..].to_vec();
+    shifted.push(message("user", "una pregunta nueva"));
+    let swapped_roles = window
+        .iter()
+        .map(|m| message("assistant", &m.content))
+        .collect::<Vec<_>>();
+
+    assert_eq!(history_hash(&window), history_hash(&window));
+    assert_eq!(history_hash(&window), history_hash(&long_history()));
+    assert_ne!(
+        history_hash(&window),
+        history_hash(&shifted),
+        "a shifted window must not reuse the old summary"
+    );
+    assert_ne!(
+        history_hash(&window),
+        history_hash(&swapped_roles),
+        "both role and content are part of the window"
+    );
+    assert_eq!(history_hash(&window).len(), 64, "a SHA-256 hex digest");
+}
+
 #[tokio::test]
-async fn repeated_turn_range_reuses_the_cached_summary_without_resummarizing() {
+async fn identical_windows_share_the_cache_key_without_resummarizing() {
     let store = Arc::new(CacheStore::default());
     let summarizer = Arc::new(FakeSummarizer::ok("resumen cacheado"));
     let compactor = Arc::new(SummarizingCompactor::new(summarizer.clone()));
-    let assembler = cached_assembler(store.clone(), compactor, "conv-1", 6);
+    let assembler = cached_assembler(store.clone(), compactor, "conv-1");
     let subject = agent(config_with_budget(200));
     let catalog = capabilities(Some(200));
+    let incoming = long_history();
 
     let first = assembler
-        .assemble(
-            &subject,
-            &catalog,
-            long_history(),
-            "current-model".to_string(),
-        )
+        .assemble(&subject, &catalog, incoming.clone(), "current-model".into())
         .await
         .expect("first assembly");
     let second = assembler
-        .assemble(
-            &subject,
-            &catalog,
-            long_history(),
-            "current-model".to_string(),
-        )
+        .assemble(&subject, &catalog, incoming.clone(), "current-model".into())
         .await
         .expect("second assembly");
 
@@ -1286,26 +1314,28 @@ async fn repeated_turn_range_reuses_the_cached_summary_without_resummarizing() {
     assert_eq!(
         second.context.memory.as_deref(),
         Some("resumen cacheado"),
-        "the cached memory must be injected on the repeat turn"
+        "an identical window must hit the cache even on a later turn"
     );
     assert_eq!(
         summarizer.captured().len(),
         1,
-        "the second turn with the same key must not re-run the expensive summarizer"
+        "the second turn must not re-run the expensive summarizer"
     );
-    assert_eq!(
-        store.len(),
-        1,
-        "one cache entry for one (cid, turn_range_end)"
-    );
+    assert_eq!(store.len(), 1, "one cache entry for one window");
     assert!(
-        first.context.history.len() < long_history().len(),
+        first.context.history.len() < incoming.len(),
         "the fresh turn must honour the compactor's suffix policy"
     );
     assert_eq!(
         pairs(&second.context.history),
         pairs(&first.context.history),
         "a cache hit must return the COMPACTED history, not the original window"
+    );
+    assert!(
+        store
+            .entry("conv-1", &history_hash(&incoming), &budget_key(200))
+            .is_some(),
+        "the entry must be keyed by (conversation, budget, window hash)"
     );
 }
 
@@ -1317,7 +1347,7 @@ async fn a_cache_hit_keeps_the_compacted_history_under_the_same_budget() {
     let store = Arc::new(CacheStore::default());
     let summarizer = Arc::new(FakeSummarizer::ok("resumen del sufijo"));
     let compactor = Arc::new(SummarizingCompactor::new(summarizer.clone()));
-    let assembler = cached_assembler(store.clone(), compactor, "conv-1", 6);
+    let assembler = cached_assembler(store.clone(), compactor, "conv-1");
     let subject = agent(config_with_budget(200));
     let catalog = capabilities(Some(200));
     let incoming = long_history();
@@ -1342,33 +1372,28 @@ async fn a_cache_hit_keeps_the_compacted_history_under_the_same_budget() {
     );
     assert_eq!(summarizer.captured().len(), 1, "no second summarization");
     let cached = store
-        .entries
-        .lock()
-        .unwrap()
-        .get(&("conv-1".to_string(), 6))
-        .expect("one cache entry")
-        .1
-        .clone();
+        .entry("conv-1", &history_hash(&incoming), &budget_key(200))
+        .expect("one cache entry");
     assert_eq!(cached.memory, "resumen del sufijo");
     assert_eq!(pairs(&cached.history), pairs(&first.context.history));
 }
 
 #[tokio::test]
-async fn a_zero_turn_range_disables_the_cache_even_with_a_store() {
+async fn identical_history_hits_and_a_shifted_window_misses() {
     let store = Arc::new(CacheStore::default());
-    let summarizer = Arc::new(FakeSummarizer::ok("sin cache"));
+    let summarizer = Arc::new(FakeSummarizer::ok("resumen por ventana"));
     let compactor = Arc::new(SummarizingCompactor::new(summarizer.clone()));
+    let assembler = cached_assembler(store.clone(), compactor, "conv-1");
     let subject = agent(config_with_budget(200));
     let catalog = capabilities(Some(200));
 
-    for _ in 0..2 {
-        cached_assembler(store.clone(), compactor.clone(), "conv-1", 0)
-            .assemble(
-                &subject,
-                &catalog,
-                long_history(),
-                "current-model".to_string(),
-            )
+    let window = long_history();
+    let mut shifted = window[1..].to_vec();
+    shifted.push(message("user", "una pregunta nueva"));
+
+    for incoming in [&window, &window, &shifted, &shifted] {
+        assembler
+            .assemble(&subject, &catalog, incoming.clone(), "current-model".into())
             .await
             .expect("assembly");
     }
@@ -1376,41 +1401,51 @@ async fn a_zero_turn_range_disables_the_cache_even_with_a_store() {
     assert_eq!(
         summarizer.captured().len(),
         2,
-        "0 is the no-cache sentinel: two turns must compact independently"
+        "two identical windows hit; the shifted window misses and compacts once"
     );
-    assert_eq!(store.len(), 0, "no cache entry may be written");
+    assert_eq!(store.len(), 2, "each distinct window has its own entry");
+    assert!(
+        store
+            .entry("conv-1", &history_hash(&window), &budget_key(200))
+            .is_some()
+            && store
+                .entry("conv-1", &history_hash(&shifted), &budget_key(200))
+                .is_some(),
+        "both window hashes are cacheable"
+    );
 }
 
 #[tokio::test]
-async fn a_new_turn_range_recomputes_the_summary() {
+async fn no_store_or_conversation_id_disables_the_cache() {
     let store = Arc::new(CacheStore::default());
-    let summarizer = Arc::new(FakeSummarizer::ok("resumen por turno"));
+    let summarizer = Arc::new(FakeSummarizer::ok("sin cache"));
+    let compactor = Arc::new(SummarizingCompactor::new(summarizer.clone()));
     let subject = agent(config_with_budget(200));
     let catalog = capabilities(Some(200));
 
-    for turn_range_end in [6, 7] {
-        cached_assembler(
-            store.clone(),
-            Arc::new(SummarizingCompactor::new(summarizer.clone())),
-            "conv-1",
-            turn_range_end,
-        )
-        .assemble(
-            &subject,
-            &catalog,
-            long_history(),
-            "current-model".to_string(),
-        )
-        .await
-        .expect("assembly");
+    let no_store = default_assembler(compactor.clone());
+    let no_conversation = default_assembler(compactor)
+        .with_compaction_cache(Some(store.clone() as Arc<dyn ConversationStore>), None);
+    for assembler in [no_store, no_conversation] {
+        for _ in 0..2 {
+            assembler
+                .assemble(
+                    &subject,
+                    &catalog,
+                    long_history(),
+                    "current-model".to_string(),
+                )
+                .await
+                .expect("assembly");
+        }
     }
 
     assert_eq!(
         summarizer.captured().len(),
-        2,
-        "a different turn range is a different compaction, not a cache hit"
+        4,
+        "without both coordinates every turn compacts independently"
     );
-    assert_eq!(store.len(), 2);
+    assert_eq!(store.len(), 0, "no cache entry may be written");
 }
 
 #[tokio::test]
@@ -1418,18 +1453,18 @@ async fn a_changed_budget_invalidates_the_cached_summary() {
     let store = Arc::new(CacheStore::default());
     let summarizer = Arc::new(FakeSummarizer::ok("resumen por presupuesto"));
     let subject = agent(config_with_budget(300));
+    let incoming = long_history();
 
     for budget in [200, 230] {
         cached_assembler(
             store.clone(),
             Arc::new(SummarizingCompactor::new(summarizer.clone())),
             "conv-1",
-            6,
         )
         .assemble(
             &subject,
             &capabilities(Some(budget)),
-            long_history(),
+            incoming.clone(),
             "current-model".to_string(),
         )
         .await
@@ -1443,7 +1478,16 @@ async fn a_changed_budget_invalidates_the_cached_summary() {
     );
     assert_eq!(
         store.len(),
-        1,
-        "the new budget overwrites the stale summary at the same turn range"
+        2,
+        "budget is part of the cache key, so the two policies have separate rows"
+    );
+    assert!(
+        store
+            .entry("conv-1", &history_hash(&incoming), &budget_key(200))
+            .is_some()
+            && store
+                .entry("conv-1", &history_hash(&incoming), &budget_key(230))
+                .is_some(),
+        "neither budget can serve the other's summary"
     );
 }

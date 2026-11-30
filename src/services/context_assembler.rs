@@ -11,7 +11,7 @@ use crate::context::analyzer::ContextEnricher;
 use crate::domain::agent::Agent;
 use crate::domain::models::ChatMessage;
 use crate::error::AppError;
-use crate::ports::compaction::{CompactRequest, CompactResult, ContextCompactor};
+use crate::ports::compaction::{history_hash, CompactRequest, CompactResult, ContextCompactor};
 use crate::ports::history::{CompactionCacheEntry, ConversationStore};
 use crate::ports::model_selection::{
     ModelCandidate, ModelSelectionRequest, ModelSelector, SelectionReason,
@@ -42,12 +42,13 @@ pub struct ContextAssembler {
     /// only *prior* turns, so without this the router would classify the previous
     /// request instead of the one being answered.
     prompt_hint: Option<String>,
-    /// Optional compaction cache. All three coordinates must be present for a
-    /// lookup: a store without a conversation id (or a caller without a store,
-    /// or a zero `turn_range_end`) keeps the old, always-compact behaviour.
+    /// Optional compaction cache. Both caller-supplied coordinates must be
+    /// present for a lookup: a caller without a store or a conversation id
+    /// keeps the old, always-compact behaviour. The third coordinate — the
+    /// hash of the bounded history — is computed here, so a caller can never
+    /// hand the cache a stale or mismatched key.
     compaction_store: Option<Arc<dyn ConversationStore>>,
     compaction_conversation_id: Option<String>,
-    compaction_turn_range_end: Option<u32>,
 }
 
 impl ContextAssembler {
@@ -60,7 +61,6 @@ impl ContextAssembler {
             prompt_hint: None,
             compaction_store: None,
             compaction_conversation_id: None,
-            compaction_turn_range_end: None,
         }
     }
 
@@ -86,28 +86,25 @@ impl ContextAssembler {
     /// Enable the additive compaction cache for this turn. `None` for the
     /// store means "no cache available", which is what a light build or a
     /// failed history store gets; a missing conversation id does the same.
-    /// `turn_range_end` must be the conversation's monotonic `turn_count`,
-    /// never the bounded history length (which saturates). `0` is the sentinel
-    /// for "no counter available", and disables the cache even with a store.
+    /// The window hash is derived from the history this assembler actually
+    /// compacts, so no caller can pass a stale coordinate.
     pub fn with_compaction_cache(
         mut self,
         store: Option<Arc<dyn ConversationStore>>,
         conversation_id: Option<String>,
-        turn_range_end: u32,
     ) -> Self {
         self.compaction_store = store;
         self.compaction_conversation_id = conversation_id;
-        self.compaction_turn_range_end = Some(turn_range_end);
         self
     }
 
-    /// The three cache coordinates, or `None` when this turn is not cacheable.
-    fn cache_coordinates(&self) -> Option<(&dyn ConversationStore, &str, u32)> {
-        let end = self.compaction_turn_range_end.filter(|turn| *turn > 0)?;
+    /// The caller-supplied cache coordinates, or `None` when this turn is not
+    /// cacheable. The third coordinate (the history hash) is added at the call
+    /// site from the exact window being compacted.
+    fn cache_coordinates(&self) -> Option<(&dyn ConversationStore, &str)> {
         Some((
             self.compaction_store.as_deref()?,
             self.compaction_conversation_id.as_deref()?,
-            end,
         ))
     }
 
@@ -148,11 +145,13 @@ impl ContextAssembler {
         };
 
         let budget_tokens = budget(capabilities, agent);
-        // Budget + reserved is the invalidation key. Prompt length is
-        // deliberately excluded: it changes on every turn (and with every
-        // optimization tweak), which would make the cache thrash. A changed
-        // budget or reserved allowance is a different compaction policy, so
-        // it must not reuse an older summary.
+        // The history coordinate is a hash of the exact window handed to the
+        // compactor. A turn counter would change on every user message and the
+        // cache would never hit; a window hash hits on identical content and
+        // misses on a shifted window, so no stale summary can be served. The
+        // prompt length is deliberately excluded from the *budget* key: it
+        // changes with every optimization tweak and would make the cache thrash.
+        let window_hash = history_hash(&history);
         let budget_key = format!("{budget_tokens}:{DEFAULT_RESERVED_TOKENS}");
         let compacted = if budget_tokens == 0 {
             // No known window on either side: keep the current behaviour and do
@@ -164,9 +163,9 @@ impl ContextAssembler {
             // replaying the original window on a hit would ignore the budget
             // the compactor was asked to enforce.
             let cached = match self.cache_coordinates() {
-                Some((store, conversation_id, turn_range_end)) => {
+                Some((store, conversation_id)) => {
                     match store
-                        .get_compaction_summary(conversation_id, turn_range_end, &budget_key)
+                        .get_compaction_summary(conversation_id, &window_hash, &budget_key)
                         .await
                     {
                         Ok(Some(entry)) if !entry.memory.trim().is_empty() => Some(CompactResult {
@@ -195,7 +194,7 @@ impl ContextAssembler {
                     budget_tokens,
                     reserved_tokens: DEFAULT_RESERVED_TOKENS,
                     conversation_id: self.compaction_conversation_id.clone(),
-                    turn_range_end: self.compaction_turn_range_end.unwrap_or_default(),
+                    history_hash: window_hash.clone(),
                 };
                 match self.compactor.compact(request).await {
                     Ok(result) => {
@@ -204,7 +203,7 @@ impl ContextAssembler {
                         // means "nothing was dropped" and must be retried. The
                         // compacted history goes in with it so a later hit
                         // replays the same suffix under the same budget.
-                        if let (Some((store, conversation_id, turn_range_end)), Some(summary)) =
+                        if let (Some((store, conversation_id)), Some(summary)) =
                             (self.cache_coordinates(), result.memory.as_deref())
                         {
                             let summary = summary.trim().to_string();
@@ -216,7 +215,7 @@ impl ContextAssembler {
                                 if let Err(err) = store
                                     .put_compaction_summary(
                                         conversation_id,
-                                        turn_range_end,
+                                        &window_hash,
                                         &budget_key,
                                         &entry,
                                     )

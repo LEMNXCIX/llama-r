@@ -43,7 +43,7 @@ fn to_export_messages(messages: &[ChatMessage]) -> Vec<ExportMessage> {
 #[async_trait]
 impl ContextCompactor for SummarizingCompactor {
     async fn compact(&self, req: CompactRequest) -> Result<CompactResult, String> {
-        // The cache coordinates (`conversation_id`, `turn_range_end`) are the
+        // The cache coordinates (`conversation_id`, `history_hash`) are the
         // assembler's concern; a compactor only needs the budget inputs.
         let CompactRequest {
             system_prompt,

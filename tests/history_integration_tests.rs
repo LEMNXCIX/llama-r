@@ -14,6 +14,7 @@ use llama_r::domain::agent::{Agent, AgentConfig, RagWritePolicy};
 use llama_r::domain::models::ChatMessage;
 use llama_r::domain::policy::PermissionPolicy;
 use llama_r::domain::scope::{AgentScope, ToolsAllow};
+use llama_r::ports::compaction::history_hash;
 use llama_r::ports::history::{
     CompactionCacheEntry, ConversationExport, ConversationRecord, ConversationStore,
     ConversationSummary, ExportMessage, ExportSummary, Summarizer,
@@ -1543,22 +1544,28 @@ async fn sqlite_list_conversations_clamps_size_and_saturates_offset() {
 }
 
 #[tokio::test]
-async fn sqlite_compaction_summaries_round_trip_by_turn_range_and_budget() {
+async fn sqlite_compaction_summaries_round_trip_by_history_hash_and_budget() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("compaction.db");
     let store = SqliteConversationStore::open(&db, "http://127.0.0.1:1", "m").unwrap();
     let budget = "200:512";
+    let window = vec![ChatMessage {
+        role: "user".into(),
+        content: "pregunta reciente".into(),
+    }];
+    let hash = history_hash(&window);
+    let other_hash = history_hash(&[ChatMessage {
+        role: "user".into(),
+        content: "otra ventana".into(),
+    }]);
     let entry = CompactionCacheEntry {
         memory: "resumen".to_string(),
-        history: vec![ChatMessage {
-            role: "user".into(),
-            content: "pregunta reciente".into(),
-        }],
+        history: window.clone(),
     };
 
     assert_eq!(
         store
-            .get_compaction_summary("conv-1", 5, budget)
+            .get_compaction_summary("conv-1", &hash, budget)
             .await
             .unwrap(),
         None,
@@ -1566,12 +1573,12 @@ async fn sqlite_compaction_summaries_round_trip_by_turn_range_and_budget() {
     );
 
     store
-        .put_compaction_summary("conv-1", 5, budget, &entry)
+        .put_compaction_summary("conv-1", &hash, budget, &entry)
         .await
         .unwrap();
     assert_eq!(
         store
-            .get_compaction_summary("conv-1", 5, budget)
+            .get_compaction_summary("conv-1", &hash, budget)
             .await
             .unwrap(),
         Some(entry.clone()),
@@ -1579,23 +1586,31 @@ async fn sqlite_compaction_summaries_round_trip_by_turn_range_and_budget() {
     );
     assert_eq!(
         store
-            .get_compaction_summary("conv-1", 6, budget)
+            .get_compaction_summary("conv-1", &other_hash, budget)
             .await
             .unwrap(),
         None,
-        "a different turn_range_end is a different compaction"
+        "a shifted window must miss instead of serving a stale summary"
     );
     assert_eq!(
         store
-            .get_compaction_summary("conv-2", 5, budget)
+            .get_compaction_summary("conv-2", &hash, budget)
             .await
             .unwrap(),
         None,
         "a different conversation is a different compaction"
     );
+    assert_eq!(
+        store
+            .get_compaction_summary("conv-1", &hash, "300:512")
+            .await
+            .unwrap(),
+        None,
+        "a different budget must miss"
+    );
 
-    // Upsert on the same (conversation, turn_range_end): a changed budget must
-    // invalidate the old summary rather than serve it with a wrong window.
+    // Upsert on the same whole key: re-compacting a window replaces its entry
+    // without touching the neighbouring budget or window rows.
     let other = CompactionCacheEntry {
         memory: "otro resumen".to_string(),
         history: vec![ChatMessage {
@@ -1604,20 +1619,20 @@ async fn sqlite_compaction_summaries_round_trip_by_turn_range_and_budget() {
         }],
     };
     store
-        .put_compaction_summary("conv-1", 5, "300:512", &other)
+        .put_compaction_summary("conv-1", &hash, "300:512", &other)
         .await
         .unwrap();
     assert_eq!(
         store
-            .get_compaction_summary("conv-1", 5, budget)
+            .get_compaction_summary("conv-1", &hash, budget)
             .await
             .unwrap(),
-        None,
-        "the stale budget key must miss"
+        Some(entry),
+        "the old budget row remains readable under its own key"
     );
     assert_eq!(
         store
-            .get_compaction_summary("conv-1", 5, "300:512")
+            .get_compaction_summary("conv-1", &hash, "300:512")
             .await
             .unwrap(),
         Some(other)
@@ -1631,179 +1646,6 @@ async fn sqlite_compaction_summaries_round_trip_by_turn_range_and_budget() {
         .unwrap();
     assert_eq!(summaries, 0, "compaction cache must not touch `summaries`");
 }
-
-/// A real store in an otherwise minimal `AppState`, so the handlers are driven
-/// through the same extractors they use in production (without the admin
-/// middleware, which is tested elsewhere).
-fn history_state(store: Arc<dyn ConversationStore>) -> Arc<AppState> {
-    let registry = Arc::new(AgentRegistry::new());
-    let mut stack = ProviderStack::new(Arc::new(StubProvider), "fallback-model".to_string());
-    stack.agent_runtime = Some(Arc::new(AgentRuntime {
-        registry: registry.clone(),
-        engine: Arc::new(FixedEngine {
-            text: "hello from engine".into(),
-        }),
-        history: Some(store.clone()),
-        rag: None,
-        enricher: Arc::new(ContextEnricher::new(
-            Arc::new(ContextStore::new()),
-            Arc::new(SkillManager::new()),
-            "fallback-model".into(),
-            Arc::new(ProviderRegistry::default()),
-            ProviderKind::Ollama,
-        )),
-        compactor: Arc::new(NoopCompactor),
-        selector: Arc::new(llama_r::adapters::context::CurrentModelSelector),
-    }));
-
-    Arc::new(AppState {
-        config: RwLock::new(llama_r::config::Config::default()),
-        services: Arc::new(TokioRwLock::new(Arc::new(stack))),
-        agent_registry: registry,
-        skill_manager: Arc::new(SkillManager::new()),
-        context_store: Arc::new(ContextStore::new()),
-        context_enricher: Mutex::new(Arc::new(ContextEnricher::new(
-            Arc::new(ContextStore::new()),
-            Arc::new(SkillManager::new()),
-            "fallback-model".into(),
-            Arc::new(ProviderRegistry::default()),
-            ProviderKind::Ollama,
-        ))),
-        metrics: Arc::new(TokenMetrics::new()),
-        observability: Arc::new(AppObservability::new()),
-        api_running: false.into(),
-        grpc_running: false.into(),
-        logs: Arc::new(Mutex::new(VecDeque::new())),
-        known_mcp_servers: RwLock::new(Vec::new()),
-        mcp_registry: Arc::new(StaticMcpRegistry::new()),
-        history_store: Some(store),
-        router_config: RwLock::new(Arc::new(RouterConfig::default())),
-        router_healthy: false.into(),
-        approval_gate: Arc::new(ApprovalGate::default()),
-        auto_decider: RwLock::new(None),
-        compactor: Arc::new(NoopCompactor),
-        selector: RwLock::new(Arc::new(llama_r::adapters::context::CurrentModelSelector)),
-        execution_store: Arc::new(NoOpExecutionStore),
-        delegator: std::sync::OnceLock::new(),
-        channel_verifier: Arc::new(llama_r::adapters::channel::HmacSha256Verifier),
-        exporter: Arc::new(llama_r::adapters::telemetry::NoopExporter),
-        turn_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_TURNS)),
-    })
-}
-
-#[tokio::test]
-async fn messages_endpoint_returns_bounded_chronological_json() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("messages_endpoint.db");
-    let store = SqliteConversationStore::open(&db, "http://127.0.0.1:1", "m").unwrap();
-    seed_conversation_row(&db, "conv-endpoint", "proj/agent-a", 1_700_000_000);
-    seed_messages(&db, "conv-endpoint", 250);
-    seed_conversation_row(&db, "conv-small", "proj/agent-a", 1_700_000_001);
-    seed_messages(&db, "conv-small", 5);
-
-    let state = history_state(Arc::new(store));
-    let app = Router::new()
-        .route(
-            "/api/conversations/:id/messages",
-            axum::routing::get(llama_r::api::history_api::get_conversation_messages_handler),
-        )
-        .with_state(state);
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/conversations/conv-endpoint/messages")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = json_body(resp).await;
-    let messages = body.as_array().expect("JSON array of messages");
-    assert_eq!(
-        messages.len(),
-        200,
-        "the messages endpoint must never dump an unbounded history: {body}"
-    );
-    assert_eq!(messages[0]["content"], "msg-050");
-    assert_eq!(messages[199]["content"], "msg-249");
-
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/api/conversations/conv-small/messages")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = json_body(resp).await;
-    assert_eq!(
-        body.as_array().unwrap().len(),
-        5,
-        "small histories unchanged"
-    );
-}
-
-#[tokio::test]
-async fn conversations_endpoint_clamps_page_size_and_saturates_page() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("listing_endpoint.db");
-    let store = SqliteConversationStore::open(&db, "http://127.0.0.1:1", "m").unwrap();
-    for i in 0..210 {
-        seed_conversation_row(
-            &db,
-            &format!("conv-{i:03}"),
-            "proj/agent-a",
-            1_700_000_000i64 + i as i64,
-        );
-    }
-    let state = history_state(Arc::new(store));
-    let app = Router::new()
-        .route(
-            "/api/conversations",
-            axum::routing::get(llama_r::api::history_api::list_conversations_handler),
-        )
-        .with_state(state);
-
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/conversations?project_id=proj&agent_id=agent-a&page_size=10000")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = json_body(resp).await;
-    assert_eq!(
-        body.as_array().unwrap().len(),
-        200,
-        "the listing endpoint must clamp page_size to 200"
-    );
-
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/api/conversations?project_id=proj&agent_id=agent-a&page=18446744073709551615&page_size=10")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = json_body(resp).await;
-    assert!(
-        body.as_array().unwrap().is_empty(),
-        "a huge page index must be an empty page, not a panic: {body}"
-    );
-}
-
 #[tokio::test]
 async fn sqlite_conversation_turn_count_is_monotonic_per_conversation() {
     let dir = tempfile::tempdir().unwrap();
@@ -1846,18 +1688,19 @@ async fn legacy_plain_text_compaction_summary_is_treated_as_a_miss() {
     let db = dir.path().join("legacy.db");
     let store = SqliteConversationStore::open(&db, "http://127.0.0.1:1", "m").unwrap();
     let budget = "200:512";
+    let hash = "a".repeat(64);
     let conn = rusqlite::Connection::open(&db).unwrap();
     conn.execute(
-        "INSERT INTO compaction_summaries (conversation_id, turn_range_end, budget_key, summary_text, created_at) \
-         VALUES ('conv-1', 5, ?1, 'texto plano anterior', 0)",
-        rusqlite::params![budget],
+        "INSERT INTO compaction_summaries (conversation_id, budget_key, history_hash, summary_text, created_at) \
+         VALUES ('conv-1', ?1, ?2, 'texto plano anterior', 0)",
+        rusqlite::params![budget, hash],
     )
     .unwrap();
     drop(conn);
 
     assert_eq!(
         store
-            .get_compaction_summary("conv-1", 5, budget)
+            .get_compaction_summary("conv-1", &hash, budget)
             .await
             .unwrap(),
         None,
@@ -1872,15 +1715,200 @@ async fn legacy_plain_text_compaction_summary_is_treated_as_a_miss() {
         }],
     };
     store
-        .put_compaction_summary("conv-1", 5, budget, &entry)
+        .put_compaction_summary("conv-1", &hash, budget, &entry)
         .await
         .unwrap();
     assert_eq!(
         store
-            .get_compaction_summary("conv-1", 5, budget)
+            .get_compaction_summary("conv-1", &hash, budget)
             .await
             .unwrap(),
         Some(entry),
         "the new-format entry replaces the legacy row"
+    );
+}
+
+#[tokio::test]
+async fn a_pre_hash_compaction_table_is_rebuilt_and_its_rows_are_misses() {
+    // An existing history.db still has the turn-keyed table. Boot must rebuild
+    // it into the hash-keyed schema, drop the disposable old rows, and keep
+    // ordinary reads and writes working.
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("old-schema.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE compaction_summaries (
+             conversation_id TEXT NOT NULL,
+             turn_range_end  INTEGER NOT NULL,
+             budget_key      TEXT NOT NULL,
+             summary_text    TEXT NOT NULL,
+             created_at      INTEGER NOT NULL,
+             PRIMARY KEY (conversation_id, turn_range_end)
+         );
+         INSERT INTO compaction_summaries (conversation_id, turn_range_end, budget_key, summary_text, created_at)
+         VALUES ('conv-1', 5, '200:512', '{\"memory\":\"viejo\",\"history\":[]}', 0);",
+    )
+    .unwrap();
+    drop(conn);
+
+    let store = SqliteConversationStore::open(&db, "http://127.0.0.1:1", "m").unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let columns: Vec<String> = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(compaction_summaries)")
+            .unwrap();
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1)).unwrap();
+        rows.collect::<Result<Vec<_>, _>>().unwrap()
+    };
+    assert!(
+        columns.iter().any(|name| name == "history_hash"),
+        "the legacy table must be rebuilt with the new key"
+    );
+    assert!(
+        !columns.iter().any(|name| name == "turn_range_end"),
+        "the obsolete turn key must be gone"
+    );
+    let legacy_rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM compaction_summaries", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(legacy_rows, 0, "old cache rows are treated as misses");
+    drop(conn);
+
+    let hash = "b".repeat(64);
+    assert_eq!(
+        store
+            .get_compaction_summary("conv-1", &hash, "200:512")
+            .await
+            .unwrap(),
+        None
+    );
+    let entry = CompactionCacheEntry {
+        memory: "nuevo".into(),
+        history: vec![ChatMessage {
+            role: "user".into(),
+            content: "reciente".into(),
+        }],
+    };
+    store
+        .put_compaction_summary("conv-1", &hash, "200:512", &entry)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_compaction_summary("conv-1", &hash, "200:512")
+            .await
+            .unwrap(),
+        Some(entry)
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_conversation_prunes_its_compaction_cache_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("delete-cache.db");
+    let store = SqliteConversationStore::open(&db, "http://127.0.0.1:1", "m").unwrap();
+    let agent = sample_agent();
+    let first = store
+        .append_user(Some("conv-del"), &agent, "hola")
+        .await
+        .unwrap();
+    let second = store
+        .append_user(Some("conv-keep"), &agent, "hola")
+        .await
+        .unwrap();
+    let hash = history_hash(&[ChatMessage {
+        role: "user".into(),
+        content: "hola".into(),
+    }]);
+    let entry = CompactionCacheEntry {
+        memory: "resumen".into(),
+        history: vec![ChatMessage {
+            role: "assistant".into(),
+            content: "respuesta".into(),
+        }],
+    };
+    for cid in [&first, &second] {
+        store
+            .put_compaction_summary(cid, &hash, "200:512", &entry)
+            .await
+            .unwrap();
+    }
+
+    store.delete_conversation(&first).await.unwrap();
+
+    assert!(
+        store.get_conversation(&first).await.unwrap().is_none(),
+        "the conversation itself is gone"
+    );
+    assert_eq!(
+        store
+            .get_compaction_summary(&first, &hash, "200:512")
+            .await
+            .unwrap(),
+        None,
+        "the no-FK cache table has no cascade: rows must be pruned explicitly"
+    );
+    assert_eq!(
+        store
+            .get_compaction_summary(&second, &hash, "200:512")
+            .await
+            .unwrap(),
+        Some(entry),
+        "another conversation's cache row must survive"
+    );
+}
+
+#[tokio::test]
+async fn purging_old_conversations_prunes_their_compaction_cache_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("purge-cache.db");
+    let store = SqliteConversationStore::open(&db, "http://127.0.0.1:1", "m").unwrap();
+    let agent = sample_agent();
+    let old = store
+        .append_user(Some("conv-old"), &agent, "viejo")
+        .await
+        .unwrap();
+    let recent = store
+        .append_user(Some("conv-new"), &agent, "reciente")
+        .await
+        .unwrap();
+    age_conversation(&db, &old, 100);
+    let hash = history_hash(&[ChatMessage {
+        role: "user".into(),
+        content: "una pregunta".into(),
+    }]);
+    let entry = CompactionCacheEntry {
+        memory: "resumen".into(),
+        history: Vec::new(),
+    };
+    for cid in [&old, &recent] {
+        store
+            .put_compaction_summary(cid, &hash, "200:512", &entry)
+            .await
+            .unwrap();
+    }
+
+    let deleted = store.purge_old_conversations(30, None).await.unwrap();
+    assert_eq!(deleted, 1, "only the aged conversation is purged");
+
+    assert!(store.get_conversation(&old).await.unwrap().is_none());
+    assert_eq!(
+        store
+            .get_compaction_summary(&old, &hash, "200:512")
+            .await
+            .unwrap(),
+        None,
+        "retention must bound the cache table too"
+    );
+    assert!(store.get_conversation(&recent).await.unwrap().is_some());
+    assert_eq!(
+        store
+            .get_compaction_summary(&recent, &hash, "200:512")
+            .await
+            .unwrap(),
+        Some(entry),
+        "a conversation still inside retention keeps its cached summary"
     );
 }

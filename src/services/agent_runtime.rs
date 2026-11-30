@@ -152,37 +152,16 @@ impl AgentRuntime {
         // The selector itself is one shared companion handle from boot/Apply.
         let relative_costs =
             crate::providers::model_costs::load_relative_costs(&crate::core::paths::get_base_dir());
-        // The cache coordinate is the conversation's monotonic `turn_count`,
-        // not the length of `history`: prior messages are loaded through a
-        // bounded window (20 rows), so that length saturates at 19 and two
-        // different turns would share one summary. The counter is read *after*
-        // `append_user`, so it already names the turn being served. With no
-        // store, no conversation id, no row, or a failing read, 0 is the
-        // sentinel for "no cache this turn" (see `with_compaction_cache`).
-        let turn_range_end = match (&self.history, req.conversation_id.as_deref()) {
-            (Some(history), Some(cid)) if !cid.trim().is_empty() => {
-                match history.conversation_turn_count(cid).await {
-                    Ok(Some(count)) if count > 0 => count,
-                    Ok(_) => 0,
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            "could not read the conversation turn count; compaction cache disabled"
-                        );
-                        0
-                    }
-                }
-            }
-            _ => 0,
-        };
+        // The cache is keyed by a hash of the exact bounded history, which the
+        // assembler derives itself. A turn counter would change on every user
+        // message and never hit; the window hash lets an unchanged window reuse
+        // its summary while a shifted one misses. The store and conversation id
+        // are all this runtime supplies; with either missing the assembler just
+        // compacts without caching.
         let assembler = ContextAssembler::new(self.enricher.clone(), self.compactor.clone())
             .with_selector(self.selector.clone(), relative_costs)
             .with_prompt_hint(req.user_message.clone())
-            .with_compaction_cache(
-                self.history.clone(),
-                req.conversation_id.clone(),
-                turn_range_end,
-            );
+            .with_compaction_cache(self.history.clone(), req.conversation_id.clone());
         let assembled = assembler
             .assemble_with_instructions(
                 &agent,
