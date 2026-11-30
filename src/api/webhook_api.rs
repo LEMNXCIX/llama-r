@@ -146,7 +146,17 @@ pub async fn webhook(
             // (it is a fresh turn, not a retry).
             let execution_id = Uuid::new_v4();
             let state = Arc::clone(&state);
+            // Backpressure: acquire before the spawn so at most
+            // MAX_CONCURRENT_TURNS tasks exist. An owned permit travels into the
+            // task and is held until the turn finishes (a parked turn keeps it
+            // until a human decides). A closed semaphore is a runtime error;
+            // the client must never get a 202 for a turn that cannot start.
+            let permit = Arc::clone(&state.turn_semaphore)
+                .acquire_owned()
+                .await
+                .map_err(|_| AppError::Runtime("turn semaphore closed".into()))?;
             tokio::spawn(async move {
+                let _permit = permit;
                 let selection = AgentSelection {
                     project_id: project_id.as_deref(),
                     agent_id: Some(agent_id.as_str()),

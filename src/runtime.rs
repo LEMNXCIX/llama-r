@@ -32,7 +32,7 @@ use crate::api::rag_api::{rag_delete_document, rag_ingest, rag_query};
 use crate::api::route_api::route_preview;
 use crate::api::skill_api::list_skills_api;
 use crate::api::webhook_api::webhook;
-use crate::config::{Config, ProviderKind, OPENROUTER_BASE_URL};
+use crate::config::{Config, ProviderKind, MAX_CONCURRENT_TURNS, OPENROUTER_BASE_URL};
 use crate::context::analyzer::ContextEnricher;
 use crate::context::store::ContextStore;
 use crate::core::hot_reload::{HotReloader, McpIdsFn, McpReloadFn};
@@ -79,7 +79,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use tokio::sync::watch;
-use tokio::sync::RwLock as TokioRwLock;
+use tokio::sync::{RwLock as TokioRwLock, Semaphore};
 use tonic::transport::Server as TonicServer;
 // `CorsLayer` is built by `crate::net::cors_layer`; no direct import needed.
 
@@ -385,6 +385,10 @@ pub fn build_app_state_with_gate(
         delegator: OnceLock::new(),
         channel_verifier: Arc::new(crate::adapters::channel::HmacSha256Verifier),
         exporter,
+        // Built once here so BOTH state constructors (`build_app_state` and
+        // this boot path) seed the same cap. It is not rotated by a settings
+        // Apply: waiters hold permits across the swap and must keep their place.
+        turn_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_TURNS)),
     });
     // The delegator needs the *finished* Arc<AppState> so its Weak can upgrade
     // at chat time. Building it here means every state factory (boot and tests)
@@ -1950,6 +1954,14 @@ pub fn mcp_reload_callback(
     Arc::new(move || reload_mcp_configs_for_state(&registry, &dir, &state))
 }
 
+/// Maximum encoded/decoded size of one gRPC message (2 MiB). The limit lives
+/// on the generated service in tonic 0.14 — `Server::builder()` has no
+/// `max_decoding_message_size`. Every RPC on `LlamaGatewayServer` shares it,
+/// including `ConnectMcp`: its bidirectional frames carry JSON-RPC payloads,
+/// so an oversized frame is refused during decoding (tonic 0.14 returns
+/// `Code::OutOfRange`) before any RPC handler runs.
+const GRPC_MESSAGE_LIMIT: usize = 2 * 1024 * 1024;
+
 pub fn start_grpc_server(runtime: &Runtime) -> tokio::task::JoinHandle<()> {
     let state = runtime.state.clone();
     let grpc_addr = runtime.grpc_addr;
@@ -1957,7 +1969,11 @@ pub fn start_grpc_server(runtime: &Runtime) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         state.grpc_running.store(true, Ordering::SeqCst);
         let serve_result = TonicServer::builder()
-            .add_service(LlamaGatewayServer::new(grpc_service))
+            .add_service(
+                LlamaGatewayServer::new(grpc_service)
+                    .max_decoding_message_size(GRPC_MESSAGE_LIMIT)
+                    .max_encoding_message_size(GRPC_MESSAGE_LIMIT),
+            )
             .serve_with_shutdown(grpc_addr, shutdown_signal())
             .await;
         state.grpc_running.store(false, Ordering::SeqCst);

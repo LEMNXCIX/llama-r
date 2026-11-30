@@ -194,6 +194,8 @@ fn pressured_request() -> CompactRequest {
         history,
         budget_tokens: 300,
         reserved_tokens: 0,
+        conversation_id: None,
+        history_hash: String::new(),
     }
 }
 

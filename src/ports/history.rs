@@ -9,6 +9,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Bound used by `get_history` when the caller passes `limit = 0`.
+///
+/// Zero is the legacy "no limit supplied" spelling, not "load the whole
+/// thread": a long conversation must never be materialized in full. Callers
+/// that want a different bound pass it explicitly.
+pub const HISTORY_DEFAULT_LIMIT: usize = 200;
+
+/// Page size used when a conversation listing omits `page_size`.
+pub const CONVERSATIONS_PAGE_SIZE_DEFAULT: usize = 20;
+
+/// Upper bound for a conversation listing's `page_size`.
+pub const CONVERSATIONS_PAGE_SIZE_MAX: usize = 200;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversationSummary {
     pub conversation_id: String,
@@ -53,6 +66,19 @@ pub struct ExportSummary {
     pub summary_text: String,
     pub indexed_in_rag: bool,
     pub created_at: i64,
+}
+
+/// One cache value for the active-context compactor.
+///
+/// Memory **and** the compacted history must be stored together: on a hit the
+/// assembler has to replay the exact suffix the compactor chose, not hand back
+/// the original (bounded) history and defeat the token budget. SQLite persists
+/// this as a single JSON blob in `summary_text`, so no schema migration is
+/// needed; a row holding plain text from before this type existed is a miss.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompactionCacheEntry {
+    pub memory: String,
+    pub history: Vec<ChatMessage>,
 }
 
 /// Turns a slice of exported messages into a short summary.
@@ -126,6 +152,9 @@ pub trait ConversationStore: Send + Sync {
     ) -> Result<(), String>;
 
     /// Returns the N most recent messages for a conversation, ordered ASC.
+    ///
+    /// `limit = 0` means [`HISTORY_DEFAULT_LIMIT`] (a bounded default), never
+    /// an unbounded read of the whole thread.
     async fn get_history(
         &self,
         conversation_id: &str,
@@ -146,6 +175,17 @@ pub trait ConversationStore: Send + Sync {
         conversation_id: &str,
     ) -> Result<Option<ConversationRecord>, String>;
 
+    /// The conversation's monotonic user-turn counter, if the store has one.
+    ///
+    /// Kept as a read-only capability; it is **no longer** a compaction cache
+    /// coordinate. A counter changes on every turn, so keying the cache by it
+    /// never produced a cross-turn hit. The assembler now hashes the bounded
+    /// history itself. The default `None` lets lightweight stores and test
+    /// fakes keep their old behaviour.
+    async fn conversation_turn_count(&self, _conversation_id: &str) -> Result<Option<u32>, String> {
+        Ok(None)
+    }
+
     /// Deletes a conversation and all its messages (cascade).
     async fn delete_conversation(&self, conversation_id: &str) -> Result<(), String>;
 
@@ -165,6 +205,43 @@ pub trait ConversationStore: Send + Sync {
         retention_days: u32,
         per_agent_days: Option<&HashMap<String, u32>>,
     ) -> Result<u64, String>;
+
+    /// Cached context-compaction value for one window of a conversation.
+    ///
+    /// The key is `(conversation_id, budget_key, history_hash)`:
+    /// `history_hash` is the deterministic hash of the exact bounded history
+    /// the assembler is about to compact, so an identical window hits and a
+    /// shifted one misses; `budget_key` prevents a changed context window from
+    /// reusing a summary produced under a different budget. The value carries
+    /// both the memory text and the *compacted* history, because a hit must
+    /// honour the same token budget as a fresh compaction. The default is a
+    /// permanent miss — test factories and stores that do not persist a cache
+    /// keep their old behaviour without implementing a new method.
+    async fn get_compaction_summary(
+        &self,
+        _conversation_id: &str,
+        _history_hash: &str,
+        _budget_key: &str,
+    ) -> Result<Option<CompactionCacheEntry>, String> {
+        Ok(None)
+    }
+
+    /// Store (or replace) a context-compaction value for this window.
+    ///
+    /// This is a different keyspace from `summaries`: those are the
+    /// continuous-learning summaries indexed in RAG; these are cheap cache
+    /// entries for the active-context compactor. The store is responsible for
+    /// pruning these rows when the conversation is deleted or aged out.
+    /// Default is a no-op.
+    async fn put_compaction_summary(
+        &self,
+        _conversation_id: &str,
+        _history_hash: &str,
+        _budget_key: &str,
+        _entry: &CompactionCacheEntry,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -271,5 +348,26 @@ mod tests {
     fn summarizer_can_be_held_as_a_trait_object() {
         let summarizer: Arc<dyn Summarizer> = Arc::new(NoopSummarizer);
         let _ = summarizer;
+    }
+
+    #[test]
+    fn compaction_cache_entry_round_trips_memory_and_compacted_history() {
+        let entry = CompactionCacheEntry {
+            memory: "dropped old turns".to_string(),
+            history: vec![ChatMessage {
+                role: "user".to_string(),
+                content: "newest question".to_string(),
+            }],
+        };
+
+        let json = serde_json::to_string(&entry).expect("serialize");
+        let decoded: CompactionCacheEntry = serde_json::from_str(&json).expect("deserialize");
+
+        assert_eq!(decoded.memory, entry.memory);
+        assert_eq!(decoded.history[0].content, "newest question");
+        assert!(
+            serde_json::from_str::<CompactionCacheEntry>("plain text memory").is_err(),
+            "a legacy plain-text summary must not decode as a cache entry"
+        );
     }
 }

@@ -40,6 +40,22 @@ use tokio_stream::{wrappers::ReceiverStream, Stream};
 use tonic::transport::{Channel, Server};
 use tower::ServiceExt;
 
+/// Same cap the production gRPC server installs. Test-local servers apply it
+/// too, so what crosses the codec in these tests matches a real deployment.
+const GRPC_MESSAGE_CAP: usize = 2 * 1024 * 1024;
+
+/// The generated service — not `Server::builder()` — owns the message-size
+/// limit in tonic 0.14. Keep this in one place so every test-local server is
+/// capped exactly like `runtime::start_grpc_server`.
+fn capped_gateway_server(
+    service: llama_r::api::grpc::GrpcService,
+) -> llama_r::api::grpc::pb::llama_gateway_server::LlamaGatewayServer<llama_r::api::grpc::GrpcService>
+{
+    llama_r::api::grpc::pb::llama_gateway_server::LlamaGatewayServer::new(service)
+        .max_decoding_message_size(GRPC_MESSAGE_CAP)
+        .max_encoding_message_size(GRPC_MESSAGE_CAP)
+}
+
 struct EchoProvider;
 
 #[async_trait::async_trait]
@@ -126,9 +142,7 @@ async fn a_real_grpc_chat_round_trip_uses_the_generated_codec() {
     let service = llama_r::api::grpc::GrpcService::new(state);
     let server = tokio::spawn(async move {
         Server::builder()
-            .add_service(
-                llama_r::api::grpc::pb::llama_gateway_server::LlamaGatewayServer::new(service),
-            )
+            .add_service(capped_gateway_server(service))
             .serve(addr)
             .await
             .expect("gRPC server failed to serve");
@@ -188,6 +202,91 @@ async fn a_real_grpc_chat_round_trip_uses_the_generated_codec() {
     assert_eq!(usage.input_tokens, 12);
     assert_eq!(usage.output_tokens, 34);
     assert_eq!(usage.cost_usd, Some(0.5));
+
+    server.abort();
+}
+
+/// An oversized frame must be refused before the service sees it. This test
+/// starts the *production* `start_grpc_server`, so a cap added only to a
+/// test-local `Server::builder()` cannot make it pass. `ConnectMcp` frames go
+/// through the same generated service and therefore share this cap.
+#[tokio::test]
+async fn grpc_chat_rejects_a_message_larger_than_the_two_mib_cap() {
+    use tonic::Code;
+
+    let addr = free_addr();
+    let stack = llama_r::services::provider_stack::ProviderStack::new(
+        Arc::new(EchoProvider) as Arc<dyn LLMProvider + Send + Sync>,
+        "fallback-model",
+    );
+    let state: Arc<AppState> = build_app_state(
+        stack,
+        Arc::new(AgentRegistry::new()),
+        Arc::new(SkillManager::new()),
+        Arc::new(ContextStore::new()),
+        Arc::new(Mutex::new(VecDeque::new())),
+        Vec::new(),
+        Arc::new(StaticMcpRegistry::new()) as Arc<dyn McpServerRegistry>,
+        None,
+    );
+    let runtime = llama_r::runtime::Runtime {
+        config: llama_r::config::Config::default(),
+        state: state.clone(),
+        router: axum::Router::new(),
+        http_addr: free_addr(),
+        grpc_addr: addr,
+    };
+    let server = llama_r::runtime::start_grpc_server(&runtime);
+
+    let mut client = None;
+    for _ in 0..80 {
+        match Channel::from_shared(format!("http://{addr}"))
+            .expect("valid URI")
+            .connect()
+            .await
+        {
+            Ok(channel) => {
+                client = Some(LlamaGatewayClient::new(channel));
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    }
+    let mut client = client.expect("gRPC server never accepted a connection");
+
+    // The oversized field is echoed by EchoProvider if it ever reaches the
+    // service. tonic 0.14.9's decoder returns Code::OutOfRange (not
+    // ResourceExhausted) when the message length exceeds the configured cap —
+    // see tonic-0.14.9/src/codec/decode.rs:217-220. Either way it never reaches
+    // the service, which is what this test pins.
+    let oversized_model = "x".repeat(GRPC_MESSAGE_CAP + 1);
+    let status = client
+        .chat(ChatRequest {
+            model: oversized_model,
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: "hola".to_string(),
+            }],
+            stream: false,
+        })
+        .await
+        .err()
+        .expect("a ChatRequest above the cap must be refused");
+    assert_eq!(status.code(), Code::OutOfRange);
+
+    // The same server still answers a normal request.
+    let ok = client
+        .chat(ChatRequest {
+            model: "fallback-model".to_string(),
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: "hola".to_string(),
+            }],
+            stream: false,
+        })
+        .await
+        .expect("a normal ChatRequest must still succeed under the cap");
+    assert_eq!(ok.into_inner().message.unwrap().content, "respuesta");
 
     server.abort();
 }
@@ -459,9 +558,7 @@ async fn spawn_mcp_grpc_client() -> (
     let service = llama_r::api::grpc::GrpcService::new(state.clone());
     let server = tokio::spawn(async move {
         Server::builder()
-            .add_service(
-                llama_r::api::grpc::pb::llama_gateway_server::LlamaGatewayServer::new(service),
-            )
+            .add_service(capped_gateway_server(service))
             .serve(addr)
             .await
             .expect("gRPC server failed to serve");

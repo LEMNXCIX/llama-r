@@ -152,9 +152,16 @@ impl AgentRuntime {
         // The selector itself is one shared companion handle from boot/Apply.
         let relative_costs =
             crate::providers::model_costs::load_relative_costs(&crate::core::paths::get_base_dir());
+        // The cache is keyed by a hash of the exact bounded history, which the
+        // assembler derives itself. A turn counter would change on every user
+        // message and never hit; the window hash lets an unchanged window reuse
+        // its summary while a shifted one misses. The store and conversation id
+        // are all this runtime supplies; with either missing the assembler just
+        // compacts without caching.
         let assembler = ContextAssembler::new(self.enricher.clone(), self.compactor.clone())
             .with_selector(self.selector.clone(), relative_costs)
-            .with_prompt_hint(req.user_message.clone());
+            .with_prompt_hint(req.user_message.clone())
+            .with_compaction_cache(self.history.clone(), req.conversation_id.clone());
         let assembled = assembler
             .assemble_with_instructions(
                 &agent,

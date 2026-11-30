@@ -124,7 +124,7 @@ mod tests {
     use super::*;
     use crate::adapters::mcp::StaticMcpRegistry;
     use crate::api::observability::AppObservability;
-    use crate::config::ProviderKind;
+    use crate::config::{ProviderKind, MAX_CONCURRENT_TURNS};
     use crate::context::analyzer::ContextEnricher;
     use crate::context::store::ContextStore;
     use crate::domain::models::{ChatRequest, ChatResponse, ChatStreamEvent, ModelInfo};
@@ -141,7 +141,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex, RwLock};
     use tempfile::TempDir;
-    use tokio::sync::RwLock as TokioRwLock;
+    use tokio::sync::{RwLock as TokioRwLock, Semaphore};
     use tokio_stream::Stream;
 
     /// A provider that answers `health_check` so the *router's* contribution
@@ -232,6 +232,7 @@ mod tests {
             delegator: std::sync::OnceLock::new(),
             channel_verifier: Arc::new(crate::adapters::channel::HmacSha256Verifier),
             exporter: Arc::new(crate::adapters::telemetry::NoopExporter),
+            turn_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_TURNS)),
         });
         (temp_dir, state)
     }

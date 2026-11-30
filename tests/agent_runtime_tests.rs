@@ -13,9 +13,11 @@ use llama_r::adapters::rig_engine::RigAgentEngine;
 use llama_r::config::{Config, ProviderKind};
 use llama_r::context::analyzer::ContextEnricher;
 use llama_r::context::store::ContextStore;
+use llama_r::domain::agent::Agent;
 use llama_r::domain::models::ChatMessage;
-use llama_r::ports::compaction::{CompactRequest, CompactResult, ContextCompactor};
+use llama_r::ports::compaction::{history_hash, CompactRequest, CompactResult, ContextCompactor};
 use llama_r::ports::engine::{AgentEngine, AgentRunEvent, AgentRunRequest, AgentRunResult};
+use llama_r::ports::history::{CompactionCacheEntry, ConversationStore};
 use llama_r::ports::mcp::McpServerRegistry;
 use llama_r::providers::registry::ProviderRegistry;
 use llama_r::services::agent_registry::AgentRegistry;
@@ -713,4 +715,278 @@ fn a_turn_uses_the_compactor_companion() {
     );
     assert_eq!(run.history.len(), 1, "only the newest turn survives");
     assert_eq!(run.history[0].content, "new question");
+}
+
+type CompactionKey = (Option<String>, String);
+
+/// A compactor that records the cache keys it was handed, so the runtime
+/// plumbing can be asserted without a real conversation store.
+struct KeyCapturingCompactor {
+    seen: Arc<Mutex<Vec<CompactionKey>>>,
+}
+
+#[async_trait::async_trait]
+impl ContextCompactor for KeyCapturingCompactor {
+    async fn compact(&self, req: CompactRequest) -> Result<CompactResult, String> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((req.conversation_id.clone(), req.history_hash));
+        Ok(CompactResult {
+            memory: Some("dropped old turns".to_string()),
+            history: req.history,
+        })
+    }
+}
+
+/// A history store that records the cache writes it was asked to make; every
+/// other port method is inert and `get_compaction_summary` is deliberately left
+/// at its default, which also proves the default "cache miss" keeps small
+/// stores compiling.
+struct CountingStore {
+    cache_writes: Arc<Mutex<Vec<CompactionKey>>>,
+}
+
+impl CountingStore {
+    fn new() -> Self {
+        Self {
+            cache_writes: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ConversationStore for CountingStore {
+    async fn append_user(
+        &self,
+        conversation_id: Option<&str>,
+        _agent: &Agent,
+        _content: &str,
+    ) -> Result<String, String> {
+        Ok(conversation_id.unwrap_or("conv-42").to_string())
+    }
+
+    async fn append_assistant(
+        &self,
+        _conversation_id: Option<&str>,
+        _agent: &Agent,
+        _content: &str,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn maybe_summarize_and_index(
+        &self,
+        _conversation_id: Option<&str>,
+        _agent: &Agent,
+        _scope: &llama_r::domain::scope::AgentScope,
+        _rag: Option<Arc<dyn llama_r::ports::rag::RagStore>>,
+    ) -> Result<Option<llama_r::ports::history::ConversationSummary>, String> {
+        Ok(None)
+    }
+
+    async fn append_tool_event(
+        &self,
+        _conversation_id: &str,
+        _tool_name: &str,
+        _success: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn get_history(
+        &self,
+        _conversation_id: &str,
+        _limit: usize,
+    ) -> Result<Vec<ChatMessage>, String> {
+        Ok(Vec::new())
+    }
+
+    async fn list_conversations(
+        &self,
+        _agent_qualified_id: &str,
+        _page: usize,
+        _page_size: usize,
+    ) -> Result<Vec<llama_r::ports::history::ConversationRecord>, String> {
+        Ok(Vec::new())
+    }
+
+    async fn get_conversation(
+        &self,
+        _conversation_id: &str,
+    ) -> Result<Option<llama_r::ports::history::ConversationRecord>, String> {
+        Ok(None)
+    }
+
+    async fn delete_conversation(&self, _conversation_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn export_conversation(
+        &self,
+        _conversation_id: &str,
+    ) -> Result<llama_r::ports::history::ConversationExport, String> {
+        Err("the fake store has no exports".to_string())
+    }
+
+    async fn purge_old_conversations(
+        &self,
+        _retention_days: u32,
+        _per_agent_days: Option<&std::collections::HashMap<String, u32>>,
+    ) -> Result<u64, String> {
+        Ok(0)
+    }
+
+    async fn put_compaction_summary(
+        &self,
+        conversation_id: &str,
+        history_hash: &str,
+        _budget_key: &str,
+        _entry: &CompactionCacheEntry,
+    ) -> Result<(), String> {
+        self.cache_writes
+            .lock()
+            .unwrap()
+            .push((Some(conversation_id.to_string()), history_hash.to_string()));
+        Ok(())
+    }
+}
+
+fn two_message_history() -> Vec<ChatMessage> {
+    vec![
+        ChatMessage {
+            role: "user".into(),
+            content: "old question".into(),
+        },
+        ChatMessage {
+            role: "assistant".into(),
+            content: "old answer".into(),
+        },
+    ]
+}
+
+#[test]
+fn a_turn_passes_the_conversation_and_history_hash_to_compaction() {
+    let _guard = env_lock().lock().unwrap();
+    let (mut runtime, _seen) = world(&[], &[]);
+    let store = Arc::new(CountingStore::new());
+    runtime.history = Some(store.clone());
+    let keys = Arc::new(Mutex::new(Vec::new()));
+    runtime.compactor = Arc::new(KeyCapturingCompactor { seen: keys.clone() });
+
+    let mut req = request();
+    req.conversation_id = Some("conv-42".to_string());
+    req.history = two_message_history();
+    chat_blocking(&runtime, req);
+
+    let keys = keys.lock().unwrap();
+    assert_eq!(keys.len(), 1, "one compaction attempt per turn");
+    assert_eq!(keys[0].0.as_deref(), Some("conv-42"));
+    assert_eq!(
+        keys[0].1,
+        history_hash(&two_message_history()),
+        "the coordinate is the hash of the window, never a turn counter or its length"
+    );
+}
+
+#[test]
+fn successive_turns_with_the_same_window_share_the_cache_key() {
+    let _guard = env_lock().lock().unwrap();
+    let (mut runtime, _seen) = world(&[], &[]);
+    let store = Arc::new(CountingStore::new());
+    runtime.history = Some(store.clone());
+    let keys = Arc::new(Mutex::new(Vec::new()));
+    runtime.compactor = Arc::new(KeyCapturingCompactor { seen: keys.clone() });
+
+    // The bounded history window is identical on both turns even though the
+    // conversation's turn_count advances. The content hash must stay the same
+    // so the second turn can reuse the summary computed for the first.
+    for _ in 0..2 {
+        let mut req = request();
+        req.conversation_id = Some("conv-42".to_string());
+        req.history = two_message_history();
+        chat_blocking(&runtime, req);
+    }
+
+    let expected = (
+        Some("conv-42".to_string()),
+        history_hash(&two_message_history()),
+    );
+    let seen_keys: Vec<CompactionKey> = keys.lock().unwrap().clone();
+    assert_eq!(
+        seen_keys.len(),
+        2,
+        "two turns compact independently against a fake store with no cache hits"
+    );
+    assert!(
+        seen_keys.iter().all(|key| key == &expected),
+        "identical windows must carry the same cache key: {seen_keys:?}"
+    );
+    assert_eq!(
+        *store.cache_writes.lock().unwrap(),
+        vec![expected.clone(), expected],
+        "each turn writes the same (conversation, window hash) entry"
+    );
+}
+
+#[test]
+fn a_shifted_window_gets_a_different_cache_key() {
+    let _guard = env_lock().lock().unwrap();
+    let (mut runtime, _seen) = world(&[], &[]);
+    let store = Arc::new(CountingStore::new());
+    runtime.history = Some(store.clone());
+    let keys = Arc::new(Mutex::new(Vec::new()));
+    runtime.compactor = Arc::new(KeyCapturingCompactor { seen: keys.clone() });
+
+    for content in ["old question", "a different question"] {
+        let mut req = request();
+        req.conversation_id = Some("conv-42".to_string());
+        req.history = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: content.to_string(),
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "old answer".into(),
+            },
+        ];
+        chat_blocking(&runtime, req);
+    }
+
+    let seen_keys = keys.lock().unwrap().clone();
+    assert_eq!(seen_keys.len(), 2);
+    assert_ne!(
+        seen_keys[0].1, seen_keys[1].1,
+        "a changed window must miss rather than serve a stale summary"
+    );
+    assert_eq!(
+        *store.cache_writes.lock().unwrap(),
+        seen_keys
+            .iter()
+            .map(|(cid, hash)| (cid.clone(), hash.clone()))
+            .collect::<Vec<_>>(),
+        "cache writes use exactly the key the compactor saw"
+    );
+}
+
+#[test]
+fn a_turn_without_a_store_still_carries_the_window_hash() {
+    let _guard = env_lock().lock().unwrap();
+    let (mut runtime, _seen) = world(&[], &[]);
+    let keys = Arc::new(Mutex::new(Vec::new()));
+    runtime.compactor = Arc::new(KeyCapturingCompactor { seen: keys.clone() });
+
+    let mut req = request();
+    req.conversation_id = None;
+    req.history = two_message_history();
+    chat_blocking(&runtime, req);
+
+    let seen_keys = keys.lock().unwrap().clone();
+    assert_eq!(seen_keys.len(), 1);
+    assert_eq!(
+        seen_keys[0],
+        (None, history_hash(&two_message_history())),
+        "without a store there is no cache, but the request still carries the window hash"
+    );
 }

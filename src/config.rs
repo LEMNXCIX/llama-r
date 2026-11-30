@@ -21,6 +21,13 @@ pub const DEFAULT_REAPER_INTERVAL_SECS: u64 = 5;
 pub const DEFAULT_OTEL_ENDPOINT: &str = "http://127.0.0.1:4318/v1/traces";
 pub const DEFAULT_OTEL_SERVICE_NAME: &str = "llama-r";
 
+/// Cap on concurrently spawned agent turns (async webhooks and park-and-
+/// acknowledge chats). Both surfaces acquire an owned permit before spawning
+/// and hold it until the turn finishes — including while parked on a human —
+/// so a full semaphore is honest backpressure: new requests wait in the
+/// handler instead of starting untracked background work.
+pub const MAX_CONCURRENT_TURNS: usize = 64;
+
 /// Default outbound HTTP request timeout, in milliseconds. Applied by the
 /// shared client factory, never read from the environment by an adapter.
 pub const DEFAULT_HTTP_TIMEOUT_MS: u64 = 30000;

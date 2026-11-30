@@ -234,67 +234,35 @@ impl RagIngestService {
     ) -> Result<IngestResult, AppError> {
         validate_source_id(source_id).map_err(AppError::Validation)?;
 
+        // Path checks, metadata and file reads are synchronous I/O. Doing them
+        // on the async thread would stall every task on that reactor worker for
+        // as long as the files take to read, so hand the whole preparation to
+        // the blocking pool. Source validation above and the store write below
+        // stay on the async side.
+        let owned_paths = paths.to_vec();
+        let owned_base = base_allow.map(Path::to_path_buf);
+        let prepared = tokio::task::spawn_blocking(move || {
+            prepare_files(owned_paths, owned_base, MAX_FILE_BYTES as usize)
+        })
+        .await
+        .map_err(|err| {
+            AppError::Runtime(format!("rag ingest file preparation task failed: {err}"))
+        })?;
+
         let mut documents = Vec::new();
         let mut files_read = 0usize;
         let mut skipped = Vec::new();
-
-        for path in paths {
-            if let Some(base) = base_allow {
-                if !is_path_under_base(path, base) {
-                    return Err(AppError::Validation(format!(
-                        "file path '{}' is outside allowed base directory",
-                        path.display()
-                    )));
+        for item in prepared {
+            match item {
+                Ok(doc) => {
+                    documents.push(doc);
+                    files_read += 1;
                 }
+                Err(SkipOrError::Skipped(file)) => skipped.push(file),
+                // Original order is preserved: the first failure aborts this
+                // request just as it did when the loop ran on the async thread.
+                Err(SkipOrError::Error(err)) => return Err(err),
             }
-
-            let meta = std::fs::metadata(path).map_err(|err| {
-                AppError::Validation(format!("cannot read '{}': {err}", path.display()))
-            })?;
-            if !meta.is_file() {
-                skipped.push(SkippedFile {
-                    path: path.display().to_string(),
-                    reason: "not a regular file".into(),
-                });
-                continue;
-            }
-            if meta.len() > MAX_FILE_BYTES {
-                tracing::warn!(
-                    path = %path.display(),
-                    size = meta.len(),
-                    limit = MAX_FILE_BYTES,
-                    "skipping oversized file during RAG ingest"
-                );
-                skipped.push(SkippedFile {
-                    path: path.display().to_string(),
-                    reason: format!("exceeds size limit of {MAX_FILE_BYTES} bytes"),
-                });
-                continue;
-            }
-
-            let bytes = std::fs::read(path).map_err(|err| {
-                AppError::Validation(format!("cannot read '{}': {err}", path.display()))
-            })?;
-            if looks_binary(&bytes) {
-                tracing::warn!(path = %path.display(), "skipping binary file during RAG ingest");
-                skipped.push(SkippedFile {
-                    path: path.display().to_string(),
-                    reason: "binary content".into(),
-                });
-                continue;
-            }
-
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            let hint = file_id_hint(path, base_allow);
-            documents.push(IngestDocument {
-                id_hint: Some(hint),
-                text,
-                metadata: json!({
-                    "kind": "file",
-                    "path": path.display().to_string(),
-                }),
-            });
-            files_read += 1;
         }
 
         let mut result = self
@@ -369,6 +337,70 @@ fn looks_binary(bytes: &[u8]) -> bool {
     sample.contains(&0)
 }
 
+/// Read one file's bytes. Kept as a separate function so the test suite can
+/// deliberately stall a single read (see `SlowReadGate`) and prove that the
+/// reactor is not held up by file I/O.
+fn read_file_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(test)]
+    maybe_block_file_read_for_test(path);
+    std::fs::read(path)
+}
+
+/// Test-only seam: when armed, the named file's read announces itself and then
+/// waits until the test releases it. All other reads are untouched, so the
+/// other tests in this module keep running normally.
+#[cfg(test)]
+struct SlowReadGate {
+    file_name: &'static str,
+    started: std::sync::mpsc::Sender<()>,
+    // `Receiver` is Send but not Sync; the Mutex makes the gate shareable.
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+#[cfg(test)]
+static SLOW_READ_GATE: std::sync::Mutex<Option<std::sync::Arc<SlowReadGate>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn maybe_block_file_read_for_test(path: &Path) {
+    let gate = SLOW_READ_GATE.lock().unwrap().clone();
+    if let Some(gate) = gate {
+        if path.file_name().and_then(|n| n.to_str()) == Some(gate.file_name) {
+            let _ = gate.started.send(());
+            let _ = gate.release.lock().unwrap().recv();
+        }
+    }
+}
+
+/// Clears the gate when the test ends, even on panic.
+#[cfg(test)]
+struct SlowReadGateGuard;
+
+#[cfg(test)]
+impl Drop for SlowReadGateGuard {
+    fn drop(&mut self) {
+        *SLOW_READ_GATE.lock().unwrap() = None;
+    }
+}
+
+#[cfg(test)]
+fn arm_slow_read_gate(
+    file_name: &'static str,
+) -> (
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+    SlowReadGateGuard,
+) {
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *SLOW_READ_GATE.lock().unwrap() = Some(std::sync::Arc::new(SlowReadGate {
+        file_name,
+        started: started_tx,
+        release: std::sync::Mutex::new(release_rx),
+    }));
+    (started_rx, release_tx, SlowReadGateGuard)
+}
+
 fn is_path_under_base(path: &Path, base: &Path) -> bool {
     let Ok(canon_base) = base.canonicalize() else {
         return false;
@@ -385,6 +417,97 @@ fn is_path_under_base(path: &Path, base: &Path) -> bool {
         }
     };
     canon_path.starts_with(&canon_base)
+}
+
+/// A path that could not become a document: either deliberately skipped (with
+/// the reason reported to the caller) or a fatal error for the whole request.
+enum SkipOrError {
+    Skipped(SkippedFile),
+    Error(AppError),
+}
+
+/// All synchronous work for `ingest_files`: path validation, metadata, reads,
+/// binary detection and id hints. Returns one result per input path, in order,
+/// so the caller can rebuild `documents` and `skipped` without reordering.
+fn prepare_files(
+    paths: Vec<PathBuf>,
+    base_allow: Option<PathBuf>,
+    max_bytes: usize,
+) -> Vec<Result<IngestDocument, SkipOrError>> {
+    let mut prepared = Vec::with_capacity(paths.len());
+    for path in paths {
+        if let Some(base) = base_allow.as_deref() {
+            if !is_path_under_base(&path, base) {
+                prepared.push(Err(SkipOrError::Error(AppError::Validation(format!(
+                    "file path '{}' is outside allowed base directory",
+                    path.display()
+                )))));
+                return prepared;
+            }
+        }
+
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                prepared.push(Err(SkipOrError::Error(AppError::Validation(format!(
+                    "cannot read '{}': {err}",
+                    path.display()
+                )))));
+                return prepared;
+            }
+        };
+        if !meta.is_file() {
+            prepared.push(Err(SkipOrError::Skipped(SkippedFile {
+                path: path.display().to_string(),
+                reason: "not a regular file".into(),
+            })));
+            continue;
+        }
+        if meta.len() > max_bytes as u64 {
+            tracing::warn!(
+                path = %path.display(),
+                size = meta.len(),
+                limit = max_bytes,
+                "skipping oversized file during RAG ingest"
+            );
+            prepared.push(Err(SkipOrError::Skipped(SkippedFile {
+                path: path.display().to_string(),
+                reason: format!("exceeds size limit of {max_bytes} bytes"),
+            })));
+            continue;
+        }
+
+        let bytes = match read_file_bytes(&path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                prepared.push(Err(SkipOrError::Error(AppError::Validation(format!(
+                    "cannot read '{}': {err}",
+                    path.display()
+                )))));
+                return prepared;
+            }
+        };
+        if looks_binary(&bytes) {
+            tracing::warn!(path = %path.display(), "skipping binary file during RAG ingest");
+            prepared.push(Err(SkipOrError::Skipped(SkippedFile {
+                path: path.display().to_string(),
+                reason: "binary content".into(),
+            })));
+            continue;
+        }
+
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let hint = file_id_hint(&path, base_allow.as_deref());
+        prepared.push(Ok(IngestDocument {
+            id_hint: Some(hint),
+            text,
+            metadata: json!({
+                "kind": "file",
+                "path": path.display().to_string(),
+            }),
+        }));
+    }
+    prepared
 }
 
 #[cfg(test)]
@@ -975,6 +1098,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ingest_files_preserves_skipped_order_and_reasons() {
+        let store: Arc<dyn RagStore> = Arc::new(InMemoryRagStore::new(Arc::new(
+            HashEmbeddingProvider::new(16),
+        )));
+        let ingest = RagIngestService::new(store);
+        let sc = scope(
+            "demo",
+            &["agent:demo/memory"],
+            RagWritePolicy::OwnMemoryOnly,
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let good1 = dir.path().join("good1.md");
+        let binary = dir.path().join("binary.bin");
+        let subdirectory = dir.path().join("subdir");
+        let oversized = dir.path().join("oversized.bin");
+        let empty = dir.path().join("empty.md");
+        let good2 = dir.path().join("good2.md");
+        std::fs::write(&good1, "Refund policy is thirty days.").unwrap();
+        std::fs::write(&binary, [0u8, 1, 2, 3, 0, 5]).unwrap();
+        std::fs::create_dir(&subdirectory).unwrap();
+        std::fs::write(&oversized, vec![b'x'; MAX_FILE_BYTES as usize + 1]).unwrap();
+        std::fs::write(&empty, "").unwrap();
+        std::fs::write(&good2, "Warranty lasts two years.").unwrap();
+
+        let result = ingest
+            .ingest_files(
+                &sc,
+                "agent:demo/memory",
+                &[
+                    good1,
+                    binary.clone(),
+                    subdirectory.clone(),
+                    oversized.clone(),
+                    empty,
+                    good2,
+                ],
+                Some(dir.path()),
+            )
+            .await
+            .unwrap();
+
+        // An empty file is read successfully but produces no chunks, so the
+        // ingest-level skip follows the three file-level skips in request order.
+        assert_eq!(result.files_read, 3);
+        assert_eq!(result.chunks_written, 2);
+        assert_eq!(
+            result.skipped,
+            vec![
+                SkippedFile {
+                    path: binary.display().to_string(),
+                    reason: "binary content".into(),
+                },
+                SkippedFile {
+                    path: subdirectory.display().to_string(),
+                    reason: "not a regular file".into(),
+                },
+                SkippedFile {
+                    path: oversized.display().to_string(),
+                    reason: format!("exceeds size limit of {MAX_FILE_BYTES} bytes"),
+                },
+                SkippedFile {
+                    path: "empty.md".into(),
+                    reason: "document produced no chunks (empty or whitespace)".into(),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn ingest_files_rejects_path_outside_base() {
         let store: Arc<dyn RagStore> = Arc::new(InMemoryRagStore::new(Arc::new(
             HashEmbeddingProvider::new(16),
@@ -1080,5 +1273,72 @@ mod tests {
             AppError::Validation(msg) => assert!(msg.contains("denied")),
             other => panic!("expected Validation, got {other:?}"),
         }
+    }
+
+    /// File reads happen on the blocking pool: a stalled read must not starve a
+    /// timer on the tokio runtime that drives the ingest.
+    #[test]
+    fn ingest_files_does_not_block_reactor_during_file_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let slow = dir.path().join("slow-read.md");
+        std::fs::write(&slow, "Knowledge about refunds.").unwrap();
+
+        let (started_rx, release_tx, _gate_guard) = arm_slow_read_gate("slow-read.md");
+
+        let store: Arc<dyn RagStore> = Arc::new(InMemoryRagStore::new(Arc::new(
+            HashEmbeddingProvider::new(16),
+        )));
+        let ingest = Arc::new(RagIngestService::new(store));
+        let sc = scope(
+            "demo",
+            &["agent:demo/memory"],
+            RagWritePolicy::OwnMemoryOnly,
+        );
+
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_ticks = ticks.clone();
+        let worker_path = slow.clone();
+        let worker_dir = dir.path().to_path_buf();
+        let worker = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let counter = worker_ticks.clone();
+                tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(std::time::Duration::from_millis(10));
+                    loop {
+                        interval.tick().await;
+                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
+                ingest
+                    .ingest_files(
+                        &sc,
+                        "agent:demo/memory",
+                        std::slice::from_ref(&worker_path),
+                        Some(&worker_dir),
+                    )
+                    .await
+            })
+        });
+
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the file read should have started");
+        // While the read is deliberately stalled, the timer on the ingest's
+        // runtime must still be able to run.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let observed_ticks = ticks.load(std::sync::atomic::Ordering::SeqCst);
+        let _ = release_tx.send(());
+
+        let result = worker.join().expect("ingest worker panicked");
+        assert!(result.is_ok(), "ingest should succeed: {result:?}");
+        assert_eq!(result.unwrap().files_read, 1);
+        assert!(
+            observed_ticks > 0,
+            "tokio timer starved while a file was being read: ingest_files blocked the reactor"
+        );
     }
 }
