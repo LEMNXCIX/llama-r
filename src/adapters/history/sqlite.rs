@@ -23,7 +23,7 @@ use uuid::Uuid;
 /// write must not fail because a conversation row is missing), so deletes and
 /// retention purges prune this table explicitly.
 const COMPACTION_SUMMARIES_DDL: &str = "
-    CREATE TABLE compaction_summaries (
+    CREATE TABLE IF NOT EXISTS compaction_summaries (
         conversation_id TEXT NOT NULL,
         budget_key      TEXT NOT NULL,
         history_hash    TEXT NOT NULL,
