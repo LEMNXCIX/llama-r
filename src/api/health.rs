@@ -218,6 +218,7 @@ mod tests {
             observability: Arc::new(AppObservability::new()),
             api_running: AtomicBool::new(false),
             grpc_running: AtomicBool::new(false),
+            provider_registry: Arc::new(ProviderRegistry::default()),
             logs: Arc::new(Mutex::new(VecDeque::new())),
             known_mcp_servers: RwLock::new(Vec::new()),
             mcp_registry: Arc::new(StaticMcpRegistry::new()),

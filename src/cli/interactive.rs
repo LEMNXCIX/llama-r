@@ -56,6 +56,7 @@ fn prompt_provider_settings(config: &mut Config) -> Result<(), Box<dyn Error + S
 
 pub async fn run_interactive_setup(
     config: &mut Config,
+    provider_registry: &crate::providers::registry::ProviderRegistry,
 ) -> Result<(ProviderStack, String), Box<dyn Error + Send + Sync>> {
     println!("Welcome to Llama-R Interactive Setup");
 
@@ -83,7 +84,7 @@ pub async fn run_interactive_setup(
     // 2. Check Health (with retry/edit loop). The stack is rebuilt from the
     // current values on every iteration so an "Edit" takes effect immediately.
     loop {
-        let stack = build_provider_stack(config, &router_config)?;
+        let stack = build_provider_stack(config, &router_config, provider_registry)?;
         println!("Checking {} provider health... ", config.provider);
         match stack.provider.health_check().await {
             Ok(_) => {
@@ -116,7 +117,7 @@ pub async fn run_interactive_setup(
     // 3. Select Model. Ollama and OpenRouter expose a model list; OpenCode is a
     // one-shot text server with no discovery contract the gateway can rely on,
     // so its model id is taken as free text.
-    let stack = build_provider_stack(config, &router_config)?;
+    let stack = build_provider_stack(config, &router_config, provider_registry)?;
     let selected_model = if config.provider == ProviderKind::OpenCode {
         Input::with_theme(&ColorfulTheme::default())
             .with_prompt("OpenCode model id")
@@ -147,7 +148,7 @@ pub async fn run_interactive_setup(
     // stack above used the pre-existing (possibly empty) model, which is fine
     // for a health check but wrong for the stack the app will actually run on.
     config.default_model = selected_model.clone();
-    let stack = build_provider_stack(config, &router_config)?;
+    let stack = build_provider_stack(config, &router_config, provider_registry)?;
 
     Ok((stack, selected_model))
 }

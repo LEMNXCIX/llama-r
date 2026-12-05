@@ -166,10 +166,22 @@ fn prepare_blocking(engine: &RigAgentEngine, req: &AgentRunRequest) -> (Vec<Stri
     (names, system)
 }
 
+/// Serializes every test in this file that drives `prepare`. The warning
+/// test installs a scoped subscriber via `tracing::subscriber::with_default`
+/// to capture the `warn!` in `prepare`; a parallel test evaluating that same
+/// callsite from another thread (no subscriber) races the capture's
+/// callsite-interest registration and the captured log intermittently comes
+/// back empty. Guarding only the capturing test does not prevent that — the
+/// other `prepare`-driving tests must hold the lock too, so no two `prepare`
+/// calls (and no parallel first evaluation of the warn callsite) overlap.
+#[allow(non_upper_case_globals)]
+static tracing_test_lock: Mutex<()> = Mutex::new(());
+
 /// The central behaviour: a model whose catalog says `tool_calling: false`
 /// gets no tools at all, even though the registry would have supplied one.
 #[test]
 fn a_model_without_tool_calling_loses_its_tools() {
+    let _guard = tracing_test_lock.lock().unwrap();
     let (engine, calls) = engine();
     let caps = capabilities_for(ProviderKind::OpenCode, "opencode-model");
     assert!(!caps.tool_calling, "fixture: OpenCode cannot call tools");
@@ -196,6 +208,7 @@ fn a_model_without_tool_calling_loses_its_tools() {
 /// through the exact same discovery path as before.
 #[test]
 fn a_tool_calling_model_keeps_its_tools() {
+    let _guard = tracing_test_lock.lock().unwrap();
     let (engine, calls) = engine();
     let caps = capabilities_for(ProviderKind::Ollama, "llama3.2");
     assert!(caps.tool_calling, "fixture: Ollama can call tools");
@@ -238,6 +251,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuf {
 /// from the real `prepare` call, not from a hand-built message.
 #[test]
 fn the_warning_names_agent_model_and_capability() {
+    let _guard = tracing_test_lock.lock().unwrap();
     let (engine, _calls) = engine();
     let caps = capabilities_for(ProviderKind::OpenCode, "opencode-model");
     let req = request(caps, "opencode-model");

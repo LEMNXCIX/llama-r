@@ -270,8 +270,7 @@ async fn grpc_chat_rejects_a_message_larger_than_the_two_mib_cap() {
             stream: false,
         })
         .await
-        .err()
-        .expect("a ChatRequest above the cap must be refused");
+        .expect_err("a ChatRequest above the cap must be refused");
     assert_eq!(status.code(), Code::OutOfRange);
 
     // The same server still answers a normal request.

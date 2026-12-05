@@ -25,6 +25,7 @@ use llama_r::domain::agent::{Agent, AgentConfig};
 use llama_r::domain::models::{ChatMessage, ChatRequest, ChatResponse, ChatStreamEvent, ModelInfo};
 use llama_r::ports::mcp::McpServerRegistry;
 use llama_r::ports::rag::EmbeddingProvider;
+use llama_r::providers::registry::ProviderRegistry;
 use llama_r::providers::LLMProvider;
 use llama_r::runtime::{
     build_app_state, build_companions_for_state, build_provider_stack, build_router,
@@ -231,7 +232,13 @@ fn bare_state(stack: ProviderStack) -> Arc<AppState> {
 async fn with_companions(state: &Arc<AppState>, config: &Config) {
     let mut stack = (*state.services_snapshot().await).clone();
     let router_config = load_router_config();
-    build_companions_for_state(state, config, &router_config, &mut stack);
+    build_companions_for_state(
+        state,
+        config,
+        &router_config,
+        &mut stack,
+        Arc::new(ProviderRegistry::default()),
+    );
     state.replace_services(stack).await;
 }
 
@@ -244,7 +251,12 @@ async fn rag_store_is_absent_when_the_selected_provider_has_no_embeddings() {
     let _env = EnvGuard::fresh();
 
     let cfg = config(ProviderKind::OpenCode);
-    let mut stack = build_provider_stack(&cfg, &load_router_config()).expect("build stack");
+    let mut stack = build_provider_stack(
+        &cfg,
+        &load_router_config(),
+        &Arc::new(ProviderRegistry::default()),
+    )
+    .expect("build stack");
     // Keep the real provider stack for the capability decision; health's live
     // probe is replaced with a local provider below.
     stack.provider = Arc::new(LocalProvider {
@@ -309,7 +321,12 @@ async fn opencode_with_embeddings_fallback_builds_rag_store() {
 
     let mut cfg = config(ProviderKind::OpenCode);
     cfg.openai_base_url = Some("https://example.test/v1".to_string());
-    let mut stack = build_provider_stack(&cfg, &load_router_config()).expect("build stack");
+    let mut stack = build_provider_stack(
+        &cfg,
+        &load_router_config(),
+        &Arc::new(ProviderRegistry::default()),
+    )
+    .expect("build stack");
     assert!(
         stack.embeddings.is_some(),
         "OPENAI_BASE_URL + OPENROUTER_API_KEY must supply an embedder"
@@ -344,7 +361,12 @@ async fn rag_store_uses_the_selected_provider_embedder() {
     let _env = EnvGuard::fresh();
 
     let cfg = config(ProviderKind::OpenRouter);
-    let mut stack = build_provider_stack(&cfg, &load_router_config()).expect("build stack");
+    let mut stack = build_provider_stack(
+        &cfg,
+        &load_router_config(),
+        &Arc::new(ProviderRegistry::default()),
+    )
+    .expect("build stack");
     assert!(stack.embeddings.is_some(), "OpenRouter serves embeddings");
     stack.provider = Arc::new(LocalProvider {
         answer: String::new(),
@@ -452,7 +474,12 @@ async fn agent_chat_without_an_engine_is_not_silent() {
     register_global_agent("helper-agent");
 
     let cfg = config(ProviderKind::OpenCode);
-    let mut stack = build_provider_stack(&cfg, &load_router_config()).expect("build stack");
+    let mut stack = build_provider_stack(
+        &cfg,
+        &load_router_config(),
+        &Arc::new(ProviderRegistry::default()),
+    )
+    .expect("build stack");
     assert!(stack.agent_runtime.is_none(), "OpenCode has no engine");
     stack.provider = Arc::new(LocalProvider {
         answer: "direct answer".to_string(),
@@ -547,7 +574,12 @@ async fn apply_replaces_the_state_enricher_embedder() {
 
     let cfg = config(ProviderKind::OpenRouter);
     // Boot stack: embedder A.
-    let mut boot_stack = build_provider_stack(&cfg, &load_router_config()).expect("boot stack");
+    let mut boot_stack = build_provider_stack(
+        &cfg,
+        &load_router_config(),
+        &Arc::new(ProviderRegistry::default()),
+    )
+    .expect("boot stack");
     boot_stack.embeddings = Some(Arc::new(ProbeEmbedder {
         calls: boot_calls.clone(),
     }));
@@ -570,8 +602,12 @@ async fn apply_replaces_the_state_enricher_embedder() {
 
     // Apply: a new stack with embedder B, installed through the same helper
     // `finish_apply` uses.
-    let mut applied_stack =
-        build_provider_stack(&cfg, &load_router_config()).expect("applied stack");
+    let mut applied_stack = build_provider_stack(
+        &cfg,
+        &load_router_config(),
+        &Arc::new(ProviderRegistry::builtins()),
+    )
+    .expect("applied stack");
     applied_stack.embeddings = Some(Arc::new(ProbeEmbedder {
         calls: applied_calls.clone(),
     }));
@@ -579,8 +615,19 @@ async fn apply_replaces_the_state_enricher_embedder() {
         answer: String::new(),
     });
     let applied_router = load_router_config();
-    build_companions_for_state(&state, &cfg, &applied_router, &mut applied_stack);
-    install_state_enricher(&state, &cfg, &applied_stack);
+    build_companions_for_state(
+        &state,
+        &cfg,
+        &applied_router,
+        &mut applied_stack,
+        Arc::new(ProviderRegistry::builtins()),
+    );
+    install_state_enricher(
+        &state,
+        &cfg,
+        &applied_stack,
+        Arc::new(ProviderRegistry::builtins()),
+    );
     state.replace_services(applied_stack).await;
 
     // Drive skill ranking through the AppState enricher that chat_core reads.

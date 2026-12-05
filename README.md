@@ -84,7 +84,7 @@ Las claves `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` y `GEMINI_API_KEY` son **nombre
 
 #### Perfiles `providers.toml`
 
-Opcional, en el directorio base. Seis perfiles integrados (`ollama`, `openrouter`, `opencode`, `openai-compatible`, `anthropic`, `gemini`) existen siempre; el archivo solo sobrescribe los campos que especifica. Cada perfil acepta `type` (uno de los seis valores de `PROVIDER`), `base_url`, `api_key_env` (**nombre** de la variable de entorno con la clave, nunca la clave) y `timeout_ms` (default `30000`; `0` se rechaza). Un archivo ausente es correcto; uno malformado se registra como aviso y se usan los perfiles integrados. Ejemplo:
+Opcional, en el directorio base. Seis perfiles integrados (`ollama`, `openrouter`, `opencode`, `openai-compatible`, `anthropic`, `gemini`) existen siempre; el archivo solo sobrescribe los campos que especifica. Cada perfil acepta `type` (uno de los seis valores de `PROVIDER`), `base_url`, `api_key_env` (**nombre** de la variable de entorno con la clave, nunca la clave) y `timeout_ms` (default `30000`; `0` se rechaza). Un archivo ausente es correcto; uno malformado se registra como aviso y se usan los perfiles integrados. El registro se carga **una sola vez al arrancar** y un Apply de Settings reutiliza ese mismo registro compartido: editar `providers.toml` requiere **reiniciar** para que surta efecto (Apply no lo recarga). En cambio, `router.toml` sí se recarga en cada Apply, así que sus umbrales de enrutamiento sí se aplican sin reiniciar. Ejemplo:
 
 ```toml
 [providers.my-openai]
@@ -203,7 +203,7 @@ POST /v1/chat/completions
 Con `ROUTER_ENABLED=true`, una petición con `X-Project` y sin `X-Agent` se enruta hacia el agente más adecuado de ese proyecto (más los agentes globales) mediante un modelo de decisión **Liquid AI d1**, en lugar de ir siempre al agente general. d1 no genera tokens: evalúa preguntas tipadas en un solo forward pass y devuelve probabilidades calibradas, así que **Ollama no puede servirlo** (sus endpoints son generativos). Necesita un `llama-server` aparte:
 
 ```bash
-llama-server -hf LiquidAI/d1-3B-GGUF:Q8_0   # sirve POST /v1/systemone en :8080
+llama-server -hf LiquidAI/d1-3B-GGUF:Q8_0   # sirve POST /v1/systemone en :8080 por defecto; llama.cpp reciente usa 9931 — ver línea "listening on"
 ```
 
 Está **desactivado por defecto**: actualizar Llama-R sin tocar nada más no cambia su comportamiento. Si nada encaja (confianza por debajo de `MIN_CONFIDENCE`, especialización por debajo de `MIN_SPECIALIZED`, o el router no responde), la petición queda en el **agente general del proyecto** (`contextos/projects/<p>/agents/<p>.toml`), nunca en un modelo sin agente — y si el proyecto no tiene agente general no hay dónde degradar: responde `400`, como antes de que existiera el router, y sin llegar a gastar una decisión. Un router caído no impide el arranque: el servidor levanta igual, `/api/health` reporta `router` (donde `healthy` es una comprobación TCP del origen configurado, no una petición a `/v1/systemone`) y las peticiones degradan al agente general (o responden `400` si el proyecto carece de uno).
@@ -230,7 +230,7 @@ curl -s http://127.0.0.1:3000/api/chat \
   -d '{"messages":[{"role":"user","content":"hazme un plan de comidas"}]}'
 ```
 
-Variables: `ROUTER_ENABLED` (`false`), `ROUTER_URL` (`http://127.0.0.1:8080`), `ROUTER_MODEL` (`d1-3b`), `ROUTER_TIMEOUT_MS` (`3000`), `MIN_CONFIDENCE` (`0.60`), `MIN_SPECIALIZED` (`0.50`). Un `router.toml` opcional en el directorio base las sobreescribe (y es el único sitio donde poner la lista `exclude`).
+Variables: `ROUTER_ENABLED` (`false`), `ROUTER_URL` (`http://127.0.0.1:8080` — el default del código sigue siendo 8080, pero llama.cpp reciente usa 9931: comprueba la línea `listening on` del servidor), `ROUTER_MODEL` (`d1-3b`), `ROUTER_TIMEOUT_MS` (`3000`), `MIN_CONFIDENCE` (`0.60`), `MIN_SPECIALIZED` (`0.50`). Un `router.toml` opcional en el directorio base las sobreescribe (y es el único sitio donde poner la lista `exclude`).
 
 gRPC hereda el enrutado (mismos `x-project`/`x-agent` en metadatos, mismo dispatch). La TUI no enruta: ahí eliges el agente a propósito.
 
@@ -287,7 +287,7 @@ Cada turno de agente se persiste en SQLite cuando el agente tiene `[memory] pers
 - **Eventos de herramientas:** se guardan el nombre de la herramienta y su éxito (`append_tool_event(conversation_id, tool_name, success)`), **sin argumentos ni salida**: ningún secreto puede llegar a esa tabla. Un sink aditivo en `AgentRunRequest` alimenta por igual los bridges MCP y los locales, en streaming y sin streaming.
 - **Retención:** `HISTORY_RETENTION_DAYS` (default 90), purge al arrancar y cada 24 h. El `retention_days` de `[memory]` de cada agente gana sobre el valor global para sus propias conversaciones; el mapa se reconstruye desde `AgentRegistry::list()` en el boot y en cada tick diario, así que un hot reload se aplica sin reiniciar. **`HISTORY_RETENTION_DAYS=0` es un kill-switch absoluto:** desactiva el purge por completo y ningún valor por agente puede reactivarlo.
 - **Concurrencia (gap 8 — decisión, no refactor):** se mantiene un `Mutex<Connection>` con WAL; no hay `tokio::sync::Mutex`, ni `spawn_blocking` por query, ni refactor async: solo se reconsiderarían con contención **medida**. Un test de dos appends concurrentes comprueba que ambas filas sobreviven.
-- **Best-effort:** fallos de persistencia, resumen o purge avisan con un warning y nunca rompen el chat. Queda diferido: reinyectar en el prompt los resúmenes guardados por el store de conversaciones (el bloque `## Conversation memory` del contexto activo es un resumen de compaction distinto, ver la sección siguiente), el crate OpenTelemetry (hay un exporter OTLP/HTTP crudo opt-in, ver abajo) y auth en los endpoints de historial (siguen públicos; el token admin cubre aprobaciones/ejecuciones/RAG/route/agentes/contextos). La compaction por presupuesto y el model routing por complejidad ya están implementados.
+- **Best-effort:** fallos de persistencia, resumen o purge avisan con un warning y nunca rompen el chat. Queda diferido: reinyectar en el prompt los resúmenes guardados por el store de conversaciones (el bloque `## Conversation memory` del contexto activo es un resumen de compaction distinto, ver la sección siguiente), el crate OpenTelemetry (hay un exporter OTLP/HTTP crudo opt-in, ver abajo) y auth en los endpoints de historial: `/api/conversations*` está bajo `X-Admin-Token` (Fase 10-A), igual que aprobaciones/ejecuciones/RAG/route/agentes/contextos. La compaction por presupuesto y el model routing por complejidad ya están implementados.
 
 API de administración:
 
@@ -437,7 +437,7 @@ policy = "always"              # never | once | always | auto
 
 `tool_pattern` es un glob simple (`*` = cualquier secuencia, resto literal, toda la cadena) y **gana la primera regla que coincide**; sin coincidencia el default es `never` (sin aprobación). `once` y `always` siguen el camino humano (no hay supresión de `once` tras el primer uso, así que hoy `once` ≡ `always`). `auto` sí consulta el router de decisión (ver "Decisión `Auto`, trazas y coste" más abajo) y puede aprobar sin humano solo con un `yes` de alta confianza; sin router degrada a humano. Sin reglas, ninguna tool pide aprobación.
 
-La tool se bloquea hasta que alguien decide, con un `approval_id` (UUID) ligado al `args_hash` (SHA-256 de los argumentos canónicos). El presupuesto de llamadas **no se carga mientras espera**: una negativa, expiración o cambio de argumentos no gasta nada. El timeout por defecto es 120 s. En un chat con streaming llega un evento SSE con el campo `approval` (`id`, `tool_name`, `args_hash`; sin argumentos en crudo). El stream gRPC lleva los mismos dos campos aditivos que SSE — `approval` (con `task_id`/`depth` opcionales para turnos delegados) y `tool` (`kind`/`tool_name`/`args_hash`/`is_error`) — sin argumentos ni vistas previas de salida en crudo. Sin streaming, el cliente descubre el pendiente sondeando `GET /api/approvals` y decide con `POST /api/approvals/:id`:
+La tool se bloquea hasta que alguien decide, con un `approval_id` (UUID) ligado al `args_hash` (SHA-256 de los argumentos canónicos). El presupuesto de llamadas **no se carga mientras espera**: una negativa, expiración o cambio de argumentos no gasta nada. Sin deadline salvo `APPROVAL_PARK=false` (entonces `APPROVAL_TIMEOUT_SECS`, 120 s). En un chat con streaming llega un evento SSE con el campo `approval` (`id`, `tool_name`, `args_hash`; sin argumentos en crudo). El stream gRPC lleva los mismos dos campos aditivos que SSE — `approval` (con `task_id`/`depth` opcionales para turnos delegados) y `tool` (`kind`/`tool_name`/`args_hash`/`is_error`) — sin argumentos ni vistas previas de salida en crudo. Sin streaming, el cliente descubre el pendiente sondeando `GET /api/approvals` y decide con `POST /api/approvals/:id`:
 
 ```bash
 # Ver pendientes (argumentos con campos sensibles redactados como [REDACTED]):
@@ -654,8 +654,8 @@ reaper: un valor numérico no positivo cae a `5`, como su helper anterior).
    constante con `state.config.admin_token`. Sin token o vacío, **todas** las
    rutas admin fallan cerradas con un `401` fijo y genérico que nunca repite el
    valor. `X-Debug` se suma, no se sustituye. `/chat`, `/api/chat`,
-   `/v1/chat/completions`, `/api/webhooks/:channel`, health, modelos, docs y el
-   historial de conversaciones siguen públicos.
+   `/v1/chat/completions`, `/api/webhooks/:channel`, health, modelos y docs
+   siguen públicos; `/api/conversations*` está bajo `X-Admin-Token` (Fase 10-A).
 2. **Aparcamiento de aprobaciones.** `Config::approval_timeout()` devuelve
    `None` cuando `APPROVAL_PARK` está activo o `APPROVAL_TIMEOUT_SECS` es `0`,
    así una decisión humana pendiente nunca expira (`ApprovalGate::parked()`);

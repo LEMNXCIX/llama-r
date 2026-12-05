@@ -11,6 +11,7 @@ use crate::domain::models::{
     ChatMessage, ChatRequest, ChatResponse, ChatStreamEvent, ModelInfo, Usage,
 };
 use crate::error::AppError;
+use crate::net;
 use crate::providers::capabilities::capabilities_for;
 use crate::providers::LLMProvider;
 use async_trait::async_trait;
@@ -36,10 +37,18 @@ impl GeminiProvider {
     /// `base_url = None` uses Google's native `v1beta` origin. A profile's
     /// `base_url` overrides it for a compatible gateway or a wire test.
     pub fn new(base_url: Option<String>, api_key: String, model: String) -> Self {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(60))
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        Self::with_timeout(base_url, api_key, model, Duration::from_secs(60))
+    }
+
+    /// Build a `GeminiProvider` whose outbound requests are bounded by `timeout`.
+    /// The message in `expect` contains no secret.
+    pub fn with_timeout(
+        base_url: Option<String>,
+        api_key: String,
+        model: String,
+        timeout: Duration,
+    ) -> Self {
+        let client = net::http_client(timeout).expect("validated timeout");
         Self {
             client,
             base_url: base_url

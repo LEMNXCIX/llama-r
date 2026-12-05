@@ -266,7 +266,7 @@ impl McpClient for HttpMcpClient {
                 json!({
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": { "name": "llama-r", "version": "0.1.0" }
+                    "clientInfo": { "name": "llama-r", "version": env!("CARGO_PKG_VERSION") }
                 }),
             )
             .await?;

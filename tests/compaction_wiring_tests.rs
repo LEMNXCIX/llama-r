@@ -23,6 +23,7 @@ use llama_r::domain::models::ChatMessage;
 use llama_r::ports::compaction::CompactRequest;
 use llama_r::ports::history::Summarizer;
 use llama_r::ports::mcp::McpServerRegistry;
+use llama_r::providers::registry::ProviderRegistry;
 use llama_r::runtime::{
     build_app_state_with_gate, build_companions_for_state, build_provider_stack, build_summarizer,
     load_router_config,
@@ -32,7 +33,8 @@ use llama_r::services::approval::ApprovalGate;
 use llama_r::services::skill_manager::SkillManager;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
+use std::sync::{Mutex, OnceLock};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -163,7 +165,8 @@ async fn fake_server(path: &'static str, response: Value) -> FakeServer {
 /// Builds boot state the same way boot does: the summarizer is supplied once
 /// and the compactor is installed from it on `AppState`.
 fn state_with_summarizer(config: &Config, summarizer: Arc<dyn Summarizer>) -> Arc<AppState> {
-    let stack = build_provider_stack(config, &load_router_config()).expect("provider stack");
+    let stack = build_provider_stack(config, &load_router_config(), &ProviderRegistry::default())
+        .expect("provider stack");
     build_app_state_with_gate(
         Arc::new(ApprovalGate::default()),
         stack,
@@ -177,6 +180,7 @@ fn state_with_summarizer(config: &Config, summarizer: Arc<dyn Summarizer>) -> Ar
         Arc::new(NoOpExecutionStore),
         config.clone(),
         Some(summarizer),
+        Arc::new(ProviderRegistry::default()),
     )
 }
 
@@ -213,7 +217,12 @@ async fn boot_with_a_configured_ollama_summarizer_installs_a_real_compactor() {
     let mut config = config_for(ProviderKind::Ollama);
     config.ollama_url = server.url.clone();
 
-    let summarizer = build_summarizer(&config, config.provider, &config.default_model);
+    let summarizer = build_summarizer(
+        &config,
+        config.provider,
+        &config.default_model,
+        Arc::new(ProviderRegistry::default()),
+    );
     assert!(!summarizer.is_noop());
     let state = state_with_summarizer(&config, summarizer);
 
@@ -238,7 +247,12 @@ async fn boot_without_a_usable_summarizer_installs_noop_and_drops_nothing() {
     let _env = EnvGuard::fresh();
     // No OLLAMA_URL: build_summarizer degrades to the quiet strategy (D10).
     let config = config_for(ProviderKind::Ollama);
-    let summarizer = build_summarizer(&config, config.provider, &config.default_model);
+    let summarizer = build_summarizer(
+        &config,
+        config.provider,
+        &config.default_model,
+        Arc::new(ProviderRegistry::default()),
+    );
     assert!(summarizer.is_noop());
     let state = state_with_summarizer(&config, summarizer);
 
@@ -277,7 +291,12 @@ async fn boot_with_an_opencode_summarizer_compacts_through_the_generate_endpoint
     let mut config = config_for(ProviderKind::OpenCode);
     config.opencode_url = server.url.clone();
 
-    let summarizer = build_summarizer(&config, config.provider, &config.default_model);
+    let summarizer = build_summarizer(
+        &config,
+        config.provider,
+        &config.default_model,
+        Arc::new(ProviderRegistry::default()),
+    );
     assert_eq!(summarizer.strategy_name(), "opencode");
     let state = state_with_summarizer(&config, summarizer);
 
@@ -308,14 +327,25 @@ async fn apply_rebuilds_the_engine_with_the_boot_compactor_handle() {
         &boot_config,
         boot_config.provider,
         &boot_config.default_model,
+        Arc::new(ProviderRegistry::default()),
     );
     let state = state_with_summarizer(&boot_config, summarizer);
 
     // Boot installs companions once, as the real runtime does.
-    let mut boot_stack =
-        build_provider_stack(&boot_config, &load_router_config()).expect("boot stack");
+    let mut boot_stack = build_provider_stack(
+        &boot_config,
+        &load_router_config(),
+        &Arc::new(ProviderRegistry::builtins()),
+    )
+    .expect("boot stack");
     let router_config = load_router_config();
-    build_companions_for_state(&state, &boot_config, &router_config, &mut boot_stack);
+    build_companions_for_state(
+        &state,
+        &boot_config,
+        &router_config,
+        &mut boot_stack,
+        Arc::new(ProviderRegistry::builtins()),
+    );
     state.replace_services(boot_stack).await;
     let boot_runtime = state
         .services
@@ -331,10 +361,20 @@ async fn apply_rebuilds_the_engine_with_the_boot_compactor_handle() {
     let mut applied_config = config_for(ProviderKind::OpenRouter);
     applied_config.openai_base_url = Some("http://router.test/v1".into());
     applied_config.openrouter_api_key = Some("sk-never-used".into());
-    let mut applied_stack =
-        build_provider_stack(&applied_config, &load_router_config()).expect("applied stack");
+    let mut applied_stack = build_provider_stack(
+        &applied_config,
+        &load_router_config(),
+        &Arc::new(ProviderRegistry::builtins()),
+    )
+    .expect("applied stack");
     let applied_router = load_router_config();
-    build_companions_for_state(&state, &applied_config, &applied_router, &mut applied_stack);
+    build_companions_for_state(
+        &state,
+        &applied_config,
+        &applied_router,
+        &mut applied_stack,
+        Arc::new(ProviderRegistry::builtins()),
+    );
     let applied_runtime = applied_stack
         .agent_runtime
         .clone()

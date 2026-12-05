@@ -19,9 +19,11 @@ use llama_r::ports::history::{
     CompactionCacheEntry, ConversationExport, ConversationRecord, ConversationStore,
     ConversationSummary, ExportMessage, ExportSummary, Summarizer,
 };
+use llama_r::providers::registry::ProviderRegistry;
 use llama_r::runtime::{build_agent_retention_map, build_summarizer};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -695,7 +697,6 @@ use llama_r::optimizer::metrics::TokenMetrics;
 use llama_r::ports::engine::{
     AgentEngine, AgentRunEvent, AgentRunRequest, AgentRunResult, ToolEvent,
 };
-use llama_r::providers::registry::ProviderRegistry;
 use llama_r::providers::LLMProvider;
 use llama_r::services::agent_registry::AgentRegistry;
 use llama_r::services::agent_runtime::{AgentRuntime, RuntimeChatRequest};
@@ -841,6 +842,7 @@ fn chat_world(persist_history: bool) -> ChatWorld {
         logs: Arc::new(Mutex::new(VecDeque::new())),
         known_mcp_servers: RwLock::new(Vec::new()),
         mcp_registry: Arc::new(StaticMcpRegistry::new()),
+        provider_registry: Arc::new(ProviderRegistry::default()),
         history_store: None,
         router_config: RwLock::new(Arc::new(RouterConfig::default())),
         router_healthy: false.into(),
@@ -1270,7 +1272,12 @@ async fn boot_builds_ollama_summarizer_for_ollama() {
         default_model: "llama3.2".into(),
         ..Config::default()
     };
-    let summarizer = build_summarizer(&config, ProviderKind::Ollama, "llama3.2");
+    let summarizer = build_summarizer(
+        &config,
+        ProviderKind::Ollama,
+        "llama3.2",
+        Arc::new(ProviderRegistry::builtins()),
+    );
     let messages = vec![ExportMessage {
         id: "m1".into(),
         role: "user".into(),
@@ -1301,7 +1308,12 @@ async fn boot_builds_noop_summarizer_when_a_key_is_missing() {
         openrouter_api_key: None,
         ..Config::default()
     };
-    let summarizer = build_summarizer(&config, ProviderKind::OpenRouter, "m");
+    let summarizer = build_summarizer(
+        &config,
+        ProviderKind::OpenRouter,
+        "m",
+        Arc::new(ProviderRegistry::builtins()),
+    );
     assert!(summarizer.is_noop());
     let messages = vec![ExportMessage {
         id: "m1".into(),

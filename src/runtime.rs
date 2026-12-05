@@ -104,15 +104,9 @@ pub fn build_context_enricher(
     skill_manager: Arc<SkillManager>,
     default_model: String,
     global_provider: ProviderKind,
+    provider_registry: Arc<ProviderRegistry>,
     embeddings: Option<Arc<dyn EmbeddingProvider>>,
 ) -> Arc<ContextEnricher> {
-    let provider_registry = Arc::new(match ProviderRegistry::load() {
-        Ok(registry) => registry,
-        Err(err) => {
-            tracing::warn!(error = %err, "invalid provider registry; using built-in profiles");
-            ProviderRegistry::default()
-        }
-    });
     let mut enricher = ContextEnricher::new(
         context_store,
         skill_manager,
@@ -248,6 +242,10 @@ pub fn build_app_state(
         // Non-boot callers have no conversation store to share a summarizer
         // with, so they keep the fail-closed no-op compactor.
         None,
+        // The shared provider registry, loaded once at boot and passed through
+        // so boot and Apply use the same profiles without re-loading providers.toml.
+        // For test callers without a registry, we use the built-in defaults.
+        Arc::new(ProviderRegistry::builtins()),
     )
 }
 
@@ -276,6 +274,9 @@ pub fn build_app_state_with_gate(
     // available, so the compactor stays a no-op instead of silently dropping
     // history with an empty summary.
     summarizer: Option<Arc<dyn Summarizer>>,
+    // The shared provider registry, loaded once at boot and passed through
+    // so boot and Apply use the same profiles without re-loading providers.toml.
+    provider_registry: Arc<ProviderRegistry>,
 ) -> Arc<AppState> {
     let metrics = Arc::new(TokenMetrics::new());
     let default_model = stack.default_model.clone();
@@ -291,6 +292,7 @@ pub fn build_app_state_with_gate(
         skill_manager.clone(),
         default_model,
         global_provider,
+        provider_registry.clone(),
         stack.embeddings.clone(),
     );
 
@@ -389,6 +391,7 @@ pub fn build_app_state_with_gate(
         // this boot path) seed the same cap. It is not rotated by a settings
         // Apply: waiters hold permits across the swap and must keep their place.
         turn_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_TURNS)),
+        provider_registry,
     });
     // The delegator needs the *finished* Arc<AppState> so its Weak can upgrade
     // at chat time. Building it here means every state factory (boot and tests)
@@ -527,6 +530,13 @@ pub async fn build_runtime(logs: Arc<Mutex<VecDeque<String>>>) -> Result<Runtime
     let skill_manager = Arc::new(SkillManager::new());
     skill_manager.scan_and_load();
 
+    // ONE provider registry for the whole process: loaded once from
+    // `providers.toml` and shared across all boot paths so the stack, enricher,
+    // summarizer and Apply path all use the same profiles without re-loading
+    // the file. Keeping it as an `Arc` means hot-reload Apply can swap the stack
+    // without re-reading the registry.
+    let provider_registry = Arc::new(load_provider_registry());
+
     // Probe with the provider the operator actually selected. The stack builder
     // encapsulates the `PROVIDER` choice (chat, router and embeddings together),
     // so reusing it here keeps the startup probe, the agent-model validation and
@@ -534,7 +544,7 @@ pub async fn build_runtime(logs: Arc<Mutex<VecDeque<String>>>) -> Result<Runtime
     // stack itself is rebuilt below with RAG/agent-runtime attached; only its
     // chat provider is needed at this point.
     let mut provider_impl: Arc<dyn LLMProvider + Send + Sync> =
-        build_provider_stack(&config, &router_config)?
+        build_provider_stack(&config, &router_config, &provider_registry)?
             .provider
             .clone();
 
@@ -573,7 +583,9 @@ pub async fn build_runtime(logs: Arc<Mutex<VecDeque<String>>>) -> Result<Runtime
             println!("Welcome to Llama-R. Let's configure your default provider.");
             // Setup mutates `config` with the chosen provider, credentials and
             // model, then hands back the stack built from exactly those values.
-            match crate::cli::interactive::run_interactive_setup(&mut config).await {
+            match crate::cli::interactive::run_interactive_setup(&mut config, &provider_registry)
+                .await
+            {
                 Ok((stack, selected_model)) => {
                     config.default_model = selected_model;
                     if let Err(err) = config.save_to_env() {
@@ -624,6 +636,7 @@ pub async fn build_runtime(logs: Arc<Mutex<VecDeque<String>>>) -> Result<Runtime
         &config,
         config.provider,
         &config.default_model,
+        provider_registry.clone(),
     ));
     #[cfg(not(feature = "history"))]
     let summarizer: Option<Arc<dyn Summarizer>> = None;
@@ -679,7 +692,7 @@ pub async fn build_runtime(logs: Arc<Mutex<VecDeque<String>>>) -> Result<Runtime
     // the user entered; otherwise build one from the boot configuration.
     let stack = match setup_stack {
         Some(stack) => stack,
-        None => build_provider_stack(&config, &router_config)?,
+        None => build_provider_stack(&config, &router_config, &provider_registry)?,
     };
     // Build the companions FROM THE SELECTED STACK. Doing it from `config` (the
     // old behaviour) meant a non-Ollama provider got a broken Ollama embedder
@@ -715,6 +728,7 @@ pub async fn build_runtime(logs: Arc<Mutex<VecDeque<String>>>) -> Result<Runtime
         execution_store.clone(),
         config.clone(),
         summarizer,
+        provider_registry.clone(),
     );
     // Build the companions only now, from the state that owns the boot gate
     // *and* the boot `auto_decider`. `CompanionHandles::from_state` reads both,
@@ -725,7 +739,13 @@ pub async fn build_runtime(logs: Arc<Mutex<VecDeque<String>>>) -> Result<Runtime
         (**guard).clone()
     };
     let boot_router_config = state.router_config_snapshot();
-    build_companions_for_state(&state, &config, &boot_router_config, &mut stack);
+    build_companions_for_state(
+        &state,
+        &config,
+        &boot_router_config,
+        &mut stack,
+        provider_registry.clone(),
+    );
     state.replace_services(stack).await;
 
     // Hot reload starts only now, once `AppState` exists and owns the live MCP
@@ -1024,9 +1044,14 @@ pub mod startup_plan {
     }
 }
 
-/// Load the optional `providers.toml` once per stack build. A malformed file
-/// is non-fatal: warn and use the built-ins, exactly like `build_app_state`.
-fn load_provider_registry() -> ProviderRegistry {
+/// Load the optional `providers.toml`. A malformed file is non-fatal: warn
+/// and use the built-ins, exactly like `build_app_state`.
+///
+/// Boot calls this once to construct the shared `Arc<ProviderRegistry>` that
+/// Settings Apply then reuses as-is (Apply does not reload `providers.toml`;
+/// editing it requires a restart). Other callers use it to build a standalone
+/// registry, mainly in tests.
+pub fn load_provider_registry() -> ProviderRegistry {
     match ProviderRegistry::load() {
         Ok(registry) => registry,
         Err(err) => {
@@ -1101,10 +1126,18 @@ fn chat_provider_from_profile(
                 timeout,
             ))
         }
-        ProviderKind::Anthropic => {
-            Arc::new(AnthropicProvider::new(base_url, key, model.to_string()))
-        }
-        ProviderKind::Gemini => Arc::new(GeminiProvider::new(base_url, key, model.to_string())),
+        ProviderKind::Anthropic => Arc::new(AnthropicProvider::with_timeout(
+            base_url,
+            key,
+            model.to_string(),
+            timeout,
+        )),
+        ProviderKind::Gemini => Arc::new(GeminiProvider::with_timeout(
+            base_url,
+            key,
+            model.to_string(),
+            timeout,
+        )),
     }
 }
 
@@ -1228,21 +1261,19 @@ pub fn openai_compatible_embeddings_fallback(
 pub fn build_provider_stack(
     config: &Config,
     router_config: &RouterConfig,
+    registry: &ProviderRegistry,
 ) -> Result<ProviderStack, AppError> {
     // `RouterConfig` is loaded exactly once by the caller (boot or a settings
     // Apply) and passed in, so the stack's router, the state's router thresholds
-    // and the companions wrapping that router cannot disagree. Routing is still
+    // and the companions that wrap it cannot disagree. Routing is still
     // inert by default; an unusable config was already downgraded to defaults by
     // `load_router_config`, never made fatal to a working server.
 
-    // Profile overlays (`providers.toml`) are read once and passed into the
-    // direct adapters below, so a custom `api_key_env` or `base_url` reaches
-    // the selected provider and its embeddings instead of a built-in guess.
-    let registry = load_provider_registry();
-    // One bounded fallback upstream, chosen deterministically from the same
-    // registry the primary was built from. Built before the match so every arm
-    // shares it; embeddings and router stay on the primary (no per-service mix).
-    let fallback_provider = build_fallback_provider(&registry, config);
+    // Profile overlays (`providers.toml`) are passed in from the shared registry,
+    // so a custom `api_key_env` or `base_url` reaches the selected provider and
+    // its embeddings instead of a built-in guess. The same registry instance is
+    // used across all boot paths to avoid re-loading `providers.toml`.
+    let fallback_provider = build_fallback_provider(registry, config);
 
     let provider: Arc<dyn LLMProvider + Send + Sync>;
     let embeddings: Option<Arc<dyn EmbeddingProvider>>;
@@ -1318,7 +1349,7 @@ pub fn build_provider_stack(
         // speak OpenAI's chat and embeddings wires, so they reuse the same
         // adapters with the profile's base URL — no duplicated client.
         ProviderKind::OpenAiCompatible => {
-            let profile = profile_for(&registry, config);
+            let profile = profile_for(registry, config);
             let key = profile_api_key(&profile);
             let base_url = profile
                 .base_url
@@ -1346,24 +1377,26 @@ pub fn build_provider_stack(
         // an OpenAI-compatible URL + key can supply them. With neither, the
         // capability stays missing and health says why.
         ProviderKind::Anthropic => {
-            let profile = profile_for(&registry, config);
-            provider = Arc::new(AnthropicProvider::new(
+            let profile = profile_for(registry, config);
+            provider = Arc::new(AnthropicProvider::with_timeout(
                 profile.base_url.clone(),
                 profile_api_key(&profile),
                 config.default_model.clone(),
+                std::time::Duration::from_millis(config.http_timeout_ms),
             ));
             embeddings = ollama_embeddings_fallback(config, "anthropic")
                 .or_else(|| openai_compatible_embeddings_fallback(config, "anthropic"));
             router = None;
         }
         ProviderKind::Gemini => {
-            let profile = profile_for(&registry, config);
+            let profile = profile_for(registry, config);
             let key = profile_api_key(&profile);
             let base_url = profile.base_url.clone();
-            provider = Arc::new(GeminiProvider::new(
+            provider = Arc::new(GeminiProvider::with_timeout(
                 base_url.clone(),
                 key.clone(),
                 config.default_model.clone(),
+                std::time::Duration::from_millis(config.http_timeout_ms),
             ));
             embeddings = Some(Arc::new(GeminiEmbeddings::new(
                 base_url,
@@ -1470,6 +1503,7 @@ pub fn build_summarizer(
     config: &Config,
     provider: ProviderKind,
     default_model: &str,
+    registry: Arc<ProviderRegistry>,
 ) -> Arc<dyn crate::ports::history::Summarizer> {
     use crate::adapters::history::summarizer::{
         ChatCompletionsSummarizer, NoopSummarizer, OllamaSummarizer, OpenCodeSummarizer,
@@ -1507,7 +1541,6 @@ pub fn build_summarizer(
             Arc::new(ChatCompletionsSummarizer::new(base, key, default_model))
         }
         ProviderKind::OpenAiCompatible | ProviderKind::Anthropic | ProviderKind::Gemini => {
-            let registry = load_provider_registry();
             // `profile_for` reads `config.provider`; make it follow the kind we
             // are actually building so a caller selecting a non-boot provider
             // still gets that provider's profile (and key variable name).
@@ -1757,7 +1790,12 @@ impl CompanionHandles {
 /// starting point: each request rebuilds it from its resolved provider, so an
 /// agent may override `PROVIDER` with its own `provider` in TOML.
 /// A capability the provider cannot offer is reported, never silently faked.
-pub fn build_companions(handles: &CompanionHandles, config: &Config, stack: &mut ProviderStack) {
+pub fn build_companions(
+    handles: &CompanionHandles,
+    config: &Config,
+    stack: &mut ProviderStack,
+    provider_registry: Arc<ProviderRegistry>,
+) {
     let (rag_store, rag_ingest) = build_rag(config, stack.embeddings.clone());
 
     #[cfg(feature = "rig-engine")]
@@ -1807,6 +1845,7 @@ pub fn build_companions(handles: &CompanionHandles, config: &Config, stack: &mut
                     handles.skill_manager.clone(),
                     config.default_model.clone(),
                     config.provider,
+                    provider_registry.clone(),
                     stack.embeddings.clone(),
                 ),
                 // The boot-installed compactor (real when the boot provider has
@@ -1858,11 +1897,17 @@ pub fn build_companions_for_state(
     config: &Config,
     router_config: &RouterConfig,
     stack: &mut ProviderStack,
+    provider_registry: Arc<ProviderRegistry>,
 ) {
     let auto_decider = build_auto_decider(router_config, stack.router.as_ref());
     let selector = build_model_selector(router_config, stack.router.as_ref());
     state.replace_routing_companions(auto_decider, selector);
-    build_companions(&CompanionHandles::from_state(state), config, stack);
+    build_companions(
+        &CompanionHandles::from_state(state),
+        config,
+        stack,
+        provider_registry,
+    );
 }
 
 /// Rebuild the `AppState` skill-ranking enricher from a selected stack and
@@ -1872,12 +1917,18 @@ pub fn build_companions_for_state(
 /// embedder after a swap. No lock is held across an await here — the guard in
 /// [`AppState::replace_context_enricher`] is released as soon as the value is
 /// installed.
-pub fn install_state_enricher(state: &AppState, config: &Config, stack: &ProviderStack) {
+pub fn install_state_enricher(
+    state: &AppState,
+    config: &Config,
+    stack: &ProviderStack,
+    provider_registry: Arc<ProviderRegistry>,
+) {
     let enricher = build_context_enricher(
         state.context_store.clone(),
         state.skill_manager.clone(),
         config.default_model.clone(),
         config.provider,
+        provider_registry,
         stack.embeddings.clone(),
     );
     state.replace_context_enricher(enricher);

@@ -46,7 +46,7 @@ fn handle_initialize(payload: &JsonRpcRequest) -> Result<axum::response::Respons
         },
         "serverInfo": {
             "name": "llama-r-gateway",
-            "version": "0.1.0"
+            "version": env!("CARGO_PKG_VERSION")
         }
     });
     jsonrpc_result(payload, result)

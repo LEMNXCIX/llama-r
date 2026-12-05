@@ -35,6 +35,7 @@ use uuid::Uuid;
 
 use crate::ports::compaction::ContextCompactor;
 use crate::ports::history::ConversationStore;
+use crate::providers::registry::ProviderRegistry;
 
 pub struct AppState {
     /// Live configuration — the single source of truth for the admin token,
@@ -77,6 +78,11 @@ pub struct AppState {
     /// Last known router reachability, set by the ladder. Deliberately not a live
     /// probe: `health()` already probes the provider on every call.
     pub router_healthy: AtomicBool,
+    /// Provider registry loaded once at boot from `providers.toml`. Shared across
+    /// all boot paths (stack, enricher, summarizer, Apply) so that a settings
+    /// Apply does not re-read the file and can use the same profiles. Outside the
+    /// hot-swapped `ProviderStack` so it survives a provider swap.
+    pub provider_registry: Arc<ProviderRegistry>,
     /// Human-approval gate. Built once at boot and deliberately NOT part of the
     /// hot-swapped `ProviderStack`: a TUI Apply rebuilds the engine and its
     /// companions but must not drop pending decisions. A dropped request leaves

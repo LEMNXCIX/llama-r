@@ -26,6 +26,7 @@ use llama_r::ports::engine::{AgentEngine, AgentRunEvent, AgentRunRequest, AgentR
 use llama_r::ports::execution::ExecutionStore;
 use llama_r::ports::mcp::McpServerRegistry;
 use llama_r::ports::router::{Answer, DecisionRequest, DecisionResponse, DecisionRouter};
+use llama_r::providers::registry::ProviderRegistry;
 use llama_r::providers::LLMProvider;
 use llama_r::runtime::build_app_state_with_gate;
 use llama_r::services::agent_registry::AgentRegistry;
@@ -275,6 +276,10 @@ async fn state_with_registry(
         llama_r::config::Config::from_env().expect("config from test env"),
         // Test states have no shared summarizer: the compactor stays no-op.
         None,
+        // The shared provider registry, loaded once at boot and passed through
+        // so boot and Apply use the same profiles without re-loading providers.toml.
+        // For test states without a registry, we use the built-in defaults.
+        Arc::new(ProviderRegistry::default()),
     )
 }
 

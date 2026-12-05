@@ -10,6 +10,7 @@
 use llama_r::adapters::channel::{load_channels, HmacSha256Verifier};
 use llama_r::domain::channel::{ChannelConfig, ChannelMode};
 use llama_r::ports::channel::ChannelSignatureVerifier;
+use llama_r::providers::registry::ProviderRegistry;
 use llama_r::services::marker_template::{message_from_template, render_markers};
 use serde_json::{json, Value};
 use std::io::Write;
@@ -339,7 +340,6 @@ use llama_r::domain::agent::{Agent, AgentConfig};
 use llama_r::domain::models::{ChatRequest, ChatResponse, ChatStreamEvent, ModelInfo};
 use llama_r::optimizer::metrics::TokenMetrics;
 use llama_r::ports::engine::{AgentEngine, AgentRunEvent, AgentRunRequest, AgentRunResult};
-use llama_r::providers::registry::ProviderRegistry;
 use llama_r::providers::LLMProvider;
 use llama_r::services::agent_registry::AgentRegistry;
 use llama_r::services::agent_runtime::AgentRuntime;
@@ -579,6 +579,7 @@ async fn world_with_verifier(
         logs: Arc::new(Mutex::new(VecDeque::new())),
         known_mcp_servers: RwLock::new(Vec::new()),
         mcp_registry: Arc::new(StaticMcpRegistry::new()),
+        provider_registry: Arc::new(ProviderRegistry::default()),
         history_store: None,
         router_config: RwLock::new(Arc::new(RouterConfig::default())),
         router_healthy: AtomicBool::new(false),

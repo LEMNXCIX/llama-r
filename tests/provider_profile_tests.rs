@@ -249,6 +249,77 @@ fn builtin_base_urls_follow_the_documented_env_defaults() {
     );
 }
 
+/// `build_provider_stack` must use the registry it is handed, not re-read
+/// `providers.toml` itself: boot loads ONE registry and shares it across the
+/// stack, enricher, summarizer and settings Apply (Task 3).
+///
+/// Proof by file mutation: load the registry from a `providers.toml` whose
+/// `openai-compatible` profile points at `https://api.example.com/v1`, build
+/// a stack, then rewrite the file to point at `https://changed.example.com/v1`.
+/// A fresh load sees the changed URL (the control assertion, so the test
+/// cannot pass vacuously), but a stack built from the originally loaded
+/// registry must still carry the ORIGINAL URL in its provider. If
+/// `build_provider_stack` reloaded internally, the second stack would report
+/// the changed URL and this test would fail.
+#[test]
+fn build_provider_stack_accepts_injected_registry_and_does_not_reload() {
+    use std::sync::Arc;
+
+    let _lock = test_lock();
+    let _env = EnvGuard::fresh();
+    _env.write_registry(
+        r#"
+[providers.openai-compatible]
+base_url = "https://api.example.com/v1"
+"#,
+    );
+
+    // The one shared registry, loaded exactly as boot loads it.
+    let registry = Arc::new(llama_r::runtime::load_provider_registry());
+    let config = llama_r::config::Config {
+        provider: ProviderKind::OpenAiCompatible,
+        default_model: "test-model".to_string(),
+        ..llama_r::config::Config::default()
+    };
+    let router_config = llama_r::runtime::load_router_config();
+
+    let stack1 = llama_r::runtime::build_provider_stack(&config, &router_config, &registry)
+        .expect("build stack from injected registry");
+    assert_eq!(
+        stack1.provider.get_base_url(),
+        "https://api.example.com/v1",
+        "first stack uses the loaded registry's profile"
+    );
+
+    // Mutate the file on disk AFTER the shared registry was loaded.
+    _env.write_registry(
+        r#"
+[providers.openai-compatible]
+base_url = "https://changed.example.com/v1"
+"#,
+    );
+    // Control: a fresh load really does see the mutated file.
+    let reloaded = llama_r::runtime::load_provider_registry();
+    assert_eq!(
+        reloaded
+            .get("openai-compatible")
+            .expect("openai-compatible profile")
+            .base_url
+            .as_deref(),
+        Some("https://changed.example.com/v1"),
+        "control: fresh load sees the mutated providers.toml"
+    );
+
+    // Same injected registry: the stack must still reflect the ORIGINAL file.
+    let stack2 = llama_r::runtime::build_provider_stack(&config, &router_config, &registry)
+        .expect("build stack from the same injected registry");
+    assert_eq!(
+        stack2.provider.get_base_url(),
+        "https://api.example.com/v1",
+        "shared registry must not reload providers.toml"
+    );
+}
+
 #[test]
 fn a_profile_literal_has_no_place_to_put_a_secret_value() {
     // Compile-time shape check: these are all the fields a profile has, and
