@@ -604,6 +604,7 @@ fn test_state(engine: Arc<dyn AgentEngine>, store: Arc<FakeStore>) -> (TempDir, 
             ..Default::default()
         },
         None,
+        Arc::new(ProviderRegistry::default()),
     );
     (dir, state)
 }

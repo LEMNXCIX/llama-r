@@ -9,6 +9,7 @@ use llama_r::domain::agent::{Agent, AgentConfig, RagWritePolicy, SubagentsConfig
 use llama_r::domain::policy::PermissionPolicy;
 use llama_r::domain::scope::{AgentScope, ToolsAllow};
 use llama_r::ports::delegation::{DelegateRequest, DelegationContext, ToolBudget};
+use llama_r::providers::registry::ProviderRegistry;
 use llama_r::services::agent_registry::AgentRegistry;
 use llama_r::services::delegation::validate_delegation;
 use std::collections::HashSet;
@@ -304,7 +305,6 @@ use llama_r::domain::models::{ChatMessage, ChatRequest, ChatResponse, ChatStream
 use llama_r::optimizer::metrics::TokenMetrics;
 use llama_r::ports::delegation::Delegator;
 use llama_r::ports::engine::{AgentEngine, AgentRunEvent, AgentRunResult};
-use llama_r::providers::registry::ProviderRegistry;
 use llama_r::providers::LLMProvider;
 use llama_r::services::agent_runtime::AgentRuntime;
 use llama_r::services::approval::ApprovalGate;
@@ -551,6 +551,7 @@ fn test_state(
         logs: Arc::new(StdMutex::new(VecDeque::new())),
         known_mcp_servers: RwLock::new(Vec::new()),
         mcp_registry: Arc::new(StaticMcpRegistry::new()),
+        provider_registry: Arc::new(ProviderRegistry::default()),
         history_store: None,
         router_config: RwLock::new(Arc::new(RouterConfig::default())),
         router_healthy: AtomicBool::new(false),

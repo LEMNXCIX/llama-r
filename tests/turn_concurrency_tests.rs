@@ -292,6 +292,7 @@ async fn world(mode: Mode) -> World {
         logs: Arc::new(Mutex::new(VecDeque::new())),
         known_mcp_servers: RwLock::new(Vec::new()),
         mcp_registry: Arc::new(StaticMcpRegistry::new()),
+        provider_registry: Arc::new(ProviderRegistry::default()),
         history_store: None,
         router_config: RwLock::new(Arc::new(RouterConfig::default())),
         router_healthy: false.into(),

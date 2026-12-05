@@ -1628,9 +1628,15 @@ async fn apply_rebuilds_companions_from_the_new_stack() {
         ..Config::default()
     };
     let router_config = load_router_config();
-    let mut stack =
-        build_provider_stack(&cfg, &router_config).expect("ollama stack with embeddings");
-    build_companions_for_state(&app.state, &cfg, &router_config, &mut stack);
+    let mut stack = build_provider_stack(&cfg, &router_config, &app.state.provider_registry)
+        .expect("ollama stack with embeddings");
+    build_companions_for_state(
+        &app.state,
+        &cfg,
+        &router_config,
+        &mut stack,
+        app.state.provider_registry.clone(),
+    );
     app.state.replace_services(stack).await;
 
     let before = app.state.services_snapshot().await;

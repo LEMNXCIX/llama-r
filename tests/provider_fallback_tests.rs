@@ -354,6 +354,7 @@ fn startup_without_credentials_has_no_fallback() {
     let stack = build_provider_stack(
         &startup_config("http://127.0.0.1:11434", "model"),
         &load_router_config(),
+        &Arc::new(ProviderRegistry::builtins()),
     )
     .expect("build stack");
     assert!(
@@ -374,6 +375,7 @@ fn startup_picks_the_first_usable_profile_when_its_key_is_set() {
     let stack = build_provider_stack(
         &startup_config("http://127.0.0.1:11434", "model"),
         &load_router_config(),
+        &Arc::new(ProviderRegistry::builtins()),
     )
     .expect("build stack");
     let fallback = stack.fallback_provider.expect("anthropic is now usable");
@@ -399,6 +401,7 @@ async fn with_no_usable_fallback_the_real_connection_error_survives() {
     let stack = build_provider_stack(
         &startup_config(&a.url(), "requested-model"),
         &load_router_config(),
+        &Arc::new(ProviderRegistry::builtins()),
     )
     .expect("build stack");
     let state = state_for(stack);

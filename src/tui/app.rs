@@ -1676,21 +1676,31 @@ impl TuiApp {
         // value, so none of them can disagree after the swap.
         let router_config = crate::runtime::load_router_config();
 
-        // 3. Build the provider stack. The shared helper attaches a real
-        // llama.cpp d1 router on the providers with no native decision endpoint
-        // (Ollama/OpenAI-compatible/Anthropic/Gemini), so an enabled router in
-        // the state always has a router in the stack behind it.
-        let mut stack = crate::runtime::build_provider_stack(&config, &router_config)
-            .map_err(|err| err.to_string())?;
+        // 3. Build the provider stack using the shared registry from AppState,
+        // so the same profiles are used without re-loading providers.toml.
+        let mut stack =
+            crate::runtime::build_provider_stack(&config, &router_config, &state.provider_registry)
+                .map_err(|err| err.to_string())?;
 
         // 4. Rebuild every provider-dependent companion from the new stack and
         // the new router config (engine, RAG, `Auto` decider, selector).
-        crate::runtime::build_companions_for_state(state, &config, &router_config, &mut stack);
+        crate::runtime::build_companions_for_state(
+            state,
+            &config,
+            &router_config,
+            &mut stack,
+            state.provider_registry.clone(),
+        );
 
         // 5. chat_core's skill-ranking enricher lives on AppState, not on the
         // stack, so it must be rebuilt from the new embedder here too — boot
         // installed it once and a swap would otherwise leave it stale.
-        crate::runtime::install_state_enricher(state, &config, &stack);
+        crate::runtime::install_state_enricher(
+            state,
+            &config,
+            &stack,
+            state.provider_registry.clone(),
+        );
 
         // 6. Swap the services, then the config/router last: no reader can see
         // the new token or thresholds while the old stack is still installed.

@@ -330,6 +330,7 @@ fn test_state(
             ..Default::default()
         },
         None,
+        Arc::new(ProviderRegistry::default()),
     );
     (dir, state)
 }

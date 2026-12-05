@@ -20,7 +20,7 @@ use axum::{
 };
 use llama_r::config::{Config, ProviderKind};
 use llama_r::ports::history::ExportMessage;
-use llama_r::runtime::build_summarizer;
+use llama_r::runtime::{build_summarizer, load_provider_registry};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex, OnceLock};
 use tempfile::TempDir;
@@ -193,7 +193,12 @@ fn ollama_selects_the_ollama_wire_summarizer() {
     let mut config = config_for(ProviderKind::Ollama);
     config.ollama_url = "http://ollama.test:11434".into();
 
-    let summarizer = build_summarizer(&config, ProviderKind::Ollama, &config.default_model);
+    let summarizer = build_summarizer(
+        &config,
+        ProviderKind::Ollama,
+        &config.default_model,
+        Arc::new(load_provider_registry()),
+    );
 
     assert_eq!(summarizer.strategy_name(), "ollama");
     assert!(
@@ -209,7 +214,12 @@ fn openrouter_selects_chat_completions_with_the_config_key() {
     let mut config = config_for(ProviderKind::OpenRouter);
     config.openrouter_api_key = Some("sk-or-selection-secret".into());
 
-    let summarizer = build_summarizer(&config, ProviderKind::OpenRouter, &config.default_model);
+    let summarizer = build_summarizer(
+        &config,
+        ProviderKind::OpenRouter,
+        &config.default_model,
+        Arc::new(load_provider_registry()),
+    );
 
     assert_eq!(summarizer.strategy_name(), "chat-completions");
     assert!(!summarizer.is_noop());
@@ -231,6 +241,7 @@ fn openai_compatible_selects_chat_completions_from_its_profile() {
         &config,
         ProviderKind::OpenAiCompatible,
         &config.default_model,
+        Arc::new(load_provider_registry()),
     );
 
     assert_eq!(summarizer.strategy_name(), "chat-completions");
@@ -250,7 +261,12 @@ base_url = "http://anthropic.test/v1"
     std::env::set_var("ANTHROPIC_API_KEY", "sk-anthropic-selection-secret");
     let config = config_for(ProviderKind::Anthropic);
 
-    let summarizer = build_summarizer(&config, ProviderKind::Anthropic, &config.default_model);
+    let summarizer = build_summarizer(
+        &config,
+        ProviderKind::Anthropic,
+        &config.default_model,
+        Arc::new(load_provider_registry()),
+    );
 
     assert_eq!(summarizer.strategy_name(), "chat-completions");
     assert!(!summarizer.is_noop());
@@ -269,7 +285,12 @@ base_url = "http://gemini.test/v1"
     std::env::set_var("GEMINI_API_KEY", "gemini-selection-secret");
     let config = config_for(ProviderKind::Gemini);
 
-    let summarizer = build_summarizer(&config, ProviderKind::Gemini, &config.default_model);
+    let summarizer = build_summarizer(
+        &config,
+        ProviderKind::Gemini,
+        &config.default_model,
+        Arc::new(load_provider_registry()),
+    );
 
     assert_eq!(summarizer.strategy_name(), "chat-completions");
     assert!(!summarizer.is_noop());
@@ -283,7 +304,12 @@ fn opencode_selects_the_opencode_generate_summarizer() {
     config.opencode_url = "http://opencode.test:4096".into();
     config.opencode_api_key = Some("opencode-selection-secret".into());
 
-    let summarizer = build_summarizer(&config, ProviderKind::OpenCode, &config.default_model);
+    let summarizer = build_summarizer(
+        &config,
+        ProviderKind::OpenCode,
+        &config.default_model,
+        Arc::new(load_provider_registry()),
+    );
 
     assert_eq!(summarizer.strategy_name(), "opencode");
     assert!(!summarizer.is_noop());
@@ -297,7 +323,12 @@ fn opencode_without_a_password_is_still_a_real_summarizer() {
     config.opencode_url = "http://opencode.test:4096".into();
     config.opencode_api_key = None; // the server has no password set
 
-    let summarizer = build_summarizer(&config, ProviderKind::OpenCode, &config.default_model);
+    let summarizer = build_summarizer(
+        &config,
+        ProviderKind::OpenCode,
+        &config.default_model,
+        Arc::new(load_provider_registry()),
+    );
 
     assert_eq!(summarizer.strategy_name(), "opencode");
     assert!(!summarizer.is_noop());
@@ -312,7 +343,12 @@ fn missing_openrouter_key_degrades_to_noop() {
     let mut config = config_for(ProviderKind::OpenRouter);
     config.openrouter_api_key = None;
 
-    let summarizer = build_summarizer(&config, ProviderKind::OpenRouter, &config.default_model);
+    let summarizer = build_summarizer(
+        &config,
+        ProviderKind::OpenRouter,
+        &config.default_model,
+        Arc::new(load_provider_registry()),
+    );
 
     assert!(summarizer.is_noop());
     assert_eq!(summarizer.strategy_name(), "noop");
@@ -326,7 +362,12 @@ fn missing_anthropic_profile_url_degrades_to_noop() {
     std::env::set_var("ANTHROPIC_API_KEY", "sk-anthropic-selection-secret");
     let config = config_for(ProviderKind::Anthropic);
 
-    let summarizer = build_summarizer(&config, ProviderKind::Anthropic, &config.default_model);
+    let summarizer = build_summarizer(
+        &config,
+        ProviderKind::Anthropic,
+        &config.default_model,
+        Arc::new(load_provider_registry()),
+    );
 
     assert!(summarizer.is_noop());
     assert_eq!(summarizer.strategy_name(), "noop");
@@ -340,7 +381,12 @@ fn missing_opencode_url_degrades_to_noop() {
     config.opencode_url = String::new();
     config.opencode_api_key = Some("opencode-selection-secret".into());
 
-    let summarizer = build_summarizer(&config, ProviderKind::OpenCode, &config.default_model);
+    let summarizer = build_summarizer(
+        &config,
+        ProviderKind::OpenCode,
+        &config.default_model,
+        Arc::new(load_provider_registry()),
+    );
 
     assert!(summarizer.is_noop());
     assert_eq!(summarizer.strategy_name(), "noop");
@@ -361,7 +407,12 @@ async fn openrouter_selection_posts_bearer_key_to_the_configured_base() {
     config.openai_base_url = Some(format!("{}/v1", server.url));
     config.openrouter_api_key = Some("sk-or-wired-secret".into());
 
-    let summarizer = build_summarizer(&config, ProviderKind::OpenRouter, &config.default_model);
+    let summarizer = build_summarizer(
+        &config,
+        ProviderKind::OpenRouter,
+        &config.default_model,
+        Arc::new(load_provider_registry()),
+    );
     let out = summarizer
         .summarize(&sample_messages())
         .await
@@ -393,7 +444,12 @@ async fn anthropic_selection_posts_profile_key_to_the_profile_base() {
     std::env::set_var("ANTHROPIC_API_KEY", "sk-anthropic-wired-secret");
     let config = config_for(ProviderKind::Anthropic);
 
-    let summarizer = build_summarizer(&config, ProviderKind::Anthropic, &config.default_model);
+    let summarizer = build_summarizer(
+        &config,
+        ProviderKind::Anthropic,
+        &config.default_model,
+        Arc::new(load_provider_registry()),
+    );
     let out = summarizer
         .summarize(&sample_messages())
         .await
@@ -421,7 +477,12 @@ async fn opencode_selection_posts_basic_auth_to_the_generate_endpoint() {
     config.opencode_url = server.url.clone();
     config.opencode_api_key = Some("opencode-wired-secret".into());
 
-    let summarizer = build_summarizer(&config, ProviderKind::OpenCode, &config.default_model);
+    let summarizer = build_summarizer(
+        &config,
+        ProviderKind::OpenCode,
+        &config.default_model,
+        Arc::new(load_provider_registry()),
+    );
     let out = summarizer
         .summarize(&sample_messages())
         .await

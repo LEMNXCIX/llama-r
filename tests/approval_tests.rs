@@ -17,6 +17,7 @@ use llama_r::domain::policy::{ApprovalPolicy, ApprovalRule, PermissionPolicy};
 use llama_r::domain::scope::{AgentScope, ToolsAllow};
 use llama_r::ports::engine::{AgentRunEvent, AgentRunResult};
 use llama_r::ports::mcp::{McpCallRequest, McpCallResult, McpClient, McpToolDef};
+use llama_r::providers::registry::ProviderRegistry;
 use llama_r::services::approval::{
     args_hash, args_hash_hex, ApprovalDecision, ApprovalError, ApprovalGate,
 };
@@ -758,6 +759,7 @@ fn api_state(gate: Arc<ApprovalGate>) -> Arc<AppState> {
             ..Default::default()
         },
         None,
+        Arc::new(ProviderRegistry::default()),
     )
 }
 

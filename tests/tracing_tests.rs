@@ -300,6 +300,7 @@ fn build_state(
         store,
         llama_r::config::Config::default(),
         None,
+        Arc::new(ProviderRegistry::default()),
     );
     (dir, state)
 }
