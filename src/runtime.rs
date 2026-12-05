@@ -626,8 +626,6 @@ pub async fn build_runtime(logs: Arc<Mutex<VecDeque<String>>>) -> Result<Runtime
     }
 
     let context_store = Arc::new(ContextStore::new());
-    // ONE provider registry for the whole process: loaded once from
-    // `providers.toml` and shared across all boot paths so the stack, enricher,
     // ONE summarizer for the whole process: the conversation store uses it for
     // indexed summaries and `build_app_state_with_gate` clones the same Arc into
     // the compactor. Building it here (rather than inside the state builder)

@@ -249,10 +249,18 @@ fn builtin_base_urls_follow_the_documented_env_defaults() {
     );
 }
 
-/// Test that build_provider_stack accepts an injected Arc<ProviderRegistry>
-/// and does NOT reload the registry from file on subsequent calls.
-/// With the shared Arc, the profile remains the same across calls;
-/// without it, load_provider_registry() would be called again.
+/// `build_provider_stack` must use the registry it is handed, not re-read
+/// `providers.toml` itself: boot loads ONE registry and shares it across the
+/// stack, enricher, summarizer and settings Apply (Task 3).
+///
+/// Proof by file mutation: load the registry from a `providers.toml` whose
+/// `openai-compatible` profile points at `https://api.example.com/v1`, build
+/// a stack, then rewrite the file to point at `https://changed.example.com/v1`.
+/// A fresh load sees the changed URL (the control assertion, so the test
+/// cannot pass vacuously), but a stack built from the originally loaded
+/// registry must still carry the ORIGINAL URL in its provider. If
+/// `build_provider_stack` reloaded internally, the second stack would report
+/// the changed URL and this test would fail.
 #[test]
 fn build_provider_stack_accepts_injected_registry_and_does_not_reload() {
     use std::sync::Arc;
@@ -261,61 +269,54 @@ fn build_provider_stack_accepts_injected_registry_and_does_not_reload() {
     let _env = EnvGuard::fresh();
     _env.write_registry(
         r#"
-[providers.custom-provider]
-type = "openai-compatible"
-base_url = "http://example.test:9000/v1"
-api_key_env = "CUSTOM_KEY"
-timeout_ms = 5000
+[providers.openai-compatible]
+base_url = "https://api.example.com/v1"
 "#,
     );
 
-    let registry = ProviderRegistry::load().expect("load registry");
-    let arc_registry = Arc::new(registry);
-    let config = llama_r::config::Config::from_env().expect("config");
+    // The one shared registry, loaded exactly as boot loads it.
+    let registry = Arc::new(llama_r::runtime::load_provider_registry());
+    let config = llama_r::config::Config {
+        provider: ProviderKind::OpenAiCompatible,
+        default_model: "test-model".to_string(),
+        ..llama_r::config::Config::default()
+    };
     let router_config = llama_r::runtime::load_router_config();
 
-    // First build with the injected registry
-    let stack1 = llama_r::runtime::build_provider_stack(&config, &router_config, &arc_registry)
-        .expect("build stack 1");
+    let stack1 = llama_r::runtime::build_provider_stack(&config, &router_config, &registry)
+        .expect("build stack from injected registry");
+    assert_eq!(
+        stack1.provider.get_base_url(),
+        "https://api.example.com/v1",
+        "first stack uses the loaded registry's profile"
+    );
 
-    // Modify the registry file to have a different profile
+    // Mutate the file on disk AFTER the shared registry was loaded.
     _env.write_registry(
         r#"
-[providers.custom-provider]
-type = "openai-compatible"
-base_url = "http://different.test:9000/v1"
-api_key_env = "CUSTOM_KEY"
-timeout_ms = 5000
+[providers.openai-compatible]
+base_url = "https://changed.example.com/v1"
 "#,
     );
-
-    // Second build with the SAME Arc - should NOT reload the file
-    // Currently this WILL reload because build_provider_stack internally calls
-    // load_provider_registry(). After the refactor, it should use the shared Arc.
-    let stack2 = llama_r::runtime::build_provider_stack(&config, &router_config, &arc_registry)
-        .expect("build stack 2");
-
-    // With the shared Arc (after refactor), both stacks use the same profile.
-    // Currently this will differ because load_provider_registry() reloads from file.
-    let profile1 = arc_registry
-        .get("custom-provider")
-        .expect("custom provider 1");
-    let profile2 = arc_registry
-        .get("custom-provider")
-        .expect("custom provider 2");
-
-    // The test asserts that the Arc's profile is the same object reference.
-    // With the shared Arc, profile1 and profile2 will be the same because
-    // the registry is not reloaded. Currently, this test will serve as a
-    // compile-time check that the signature accepts the registry parameter.
-    // After refactoring, this will also assert the profile is preserved.
+    // Control: a fresh load really does see the mutated file.
+    let reloaded = llama_r::runtime::load_provider_registry();
     assert_eq!(
-        profile1.name, profile2.name,
-        "shared Arc should preserve profile across calls"
+        reloaded
+            .get("openai-compatible")
+            .expect("openai-compatible profile")
+            .base_url
+            .as_deref(),
+        Some("https://changed.example.com/v1"),
+        "control: fresh load sees the mutated providers.toml"
     );
+
+    // Same injected registry: the stack must still reflect the ORIGINAL file.
+    let stack2 = llama_r::runtime::build_provider_stack(&config, &router_config, &registry)
+        .expect("build stack from the same injected registry");
     assert_eq!(
-        profile1.base_url, profile2.base_url,
-        "shared Arc should preserve base_url across calls"
+        stack2.provider.get_base_url(),
+        "https://api.example.com/v1",
+        "shared registry must not reload providers.toml"
     );
 }
 
