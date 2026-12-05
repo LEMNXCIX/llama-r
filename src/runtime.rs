@@ -1044,8 +1044,13 @@ pub mod startup_plan {
     }
 }
 
-/// Load the optional `providers.toml` once per stack build. A malformed file
-/// is non-fatal: warn and use the built-ins, exactly like `build_app_state`.
+/// Load the optional `providers.toml`. A malformed file is non-fatal: warn
+/// and use the built-ins, exactly like `build_app_state`.
+///
+/// Boot calls this once to construct the shared `Arc<ProviderRegistry>` that
+/// Settings Apply then reuses as-is (Apply does not reload `providers.toml`;
+/// editing it requires a restart). Other callers use it to build a standalone
+/// registry, mainly in tests.
 pub fn load_provider_registry() -> ProviderRegistry {
     match ProviderRegistry::load() {
         Ok(registry) => registry,

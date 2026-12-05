@@ -84,7 +84,7 @@ Las claves `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` y `GEMINI_API_KEY` son **nombre
 
 #### Perfiles `providers.toml`
 
-Opcional, en el directorio base. Seis perfiles integrados (`ollama`, `openrouter`, `opencode`, `openai-compatible`, `anthropic`, `gemini`) existen siempre; el archivo solo sobrescribe los campos que especifica. Cada perfil acepta `type` (uno de los seis valores de `PROVIDER`), `base_url`, `api_key_env` (**nombre** de la variable de entorno con la clave, nunca la clave) y `timeout_ms` (default `30000`; `0` se rechaza). Un archivo ausente es correcto; uno malformado se registra como aviso y se usan los perfiles integrados. Ejemplo:
+Opcional, en el directorio base. Seis perfiles integrados (`ollama`, `openrouter`, `opencode`, `openai-compatible`, `anthropic`, `gemini`) existen siempre; el archivo solo sobrescribe los campos que especifica. Cada perfil acepta `type` (uno de los seis valores de `PROVIDER`), `base_url`, `api_key_env` (**nombre** de la variable de entorno con la clave, nunca la clave) y `timeout_ms` (default `30000`; `0` se rechaza). Un archivo ausente es correcto; uno malformado se registra como aviso y se usan los perfiles integrados. El registro se carga **una sola vez al arrancar** y un Apply de Settings reutiliza ese mismo registro compartido: editar `providers.toml` requiere **reiniciar** para que surta efecto (Apply no lo recarga). En cambio, `router.toml` sí se recarga en cada Apply, así que sus umbrales de enrutamiento sí se aplican sin reiniciar. Ejemplo:
 
 ```toml
 [providers.my-openai]
