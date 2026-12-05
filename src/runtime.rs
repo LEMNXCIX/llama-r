@@ -1344,7 +1344,7 @@ pub fn build_provider_stack(
         // speak OpenAI's chat and embeddings wires, so they reuse the same
         // adapters with the profile's base URL — no duplicated client.
         ProviderKind::OpenAiCompatible => {
-            let profile = profile_for(&registry, config);
+            let profile = profile_for(registry, config);
             let key = profile_api_key(&profile);
             let base_url = profile
                 .base_url
@@ -1372,7 +1372,7 @@ pub fn build_provider_stack(
         // an OpenAI-compatible URL + key can supply them. With neither, the
         // capability stays missing and health says why.
         ProviderKind::Anthropic => {
-            let profile = profile_for(&registry, config);
+            let profile = profile_for(registry, config);
             provider = Arc::new(AnthropicProvider::with_timeout(
                 profile.base_url.clone(),
                 profile_api_key(&profile),
@@ -1384,7 +1384,7 @@ pub fn build_provider_stack(
             router = None;
         }
         ProviderKind::Gemini => {
-            let profile = profile_for(&registry, config);
+            let profile = profile_for(registry, config);
             let key = profile_api_key(&profile);
             let base_url = profile.base_url.clone();
             provider = Arc::new(GeminiProvider::with_timeout(

@@ -17,7 +17,7 @@ use axum::{
     Json, Router,
 };
 use llama_r::config::{Config, ProviderKind};
-use llama_r::providers::registry::{ProviderRegistry, DEFAULT_PROVIDER_TIMEOUT_MS};
+use llama_r::providers::registry::ProviderRegistry;
 use llama_r::runtime::{build_provider_stack, load_router_config};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
