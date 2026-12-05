@@ -1102,9 +1102,13 @@ fn chat_provider_from_profile(
             ))
         }
         ProviderKind::Anthropic => {
-            Arc::new(AnthropicProvider::new(base_url, key, model.to_string()))
+            Arc::new(AnthropicProvider::with_timeout(
+                base_url, key, model.to_string(), timeout,
+            ))
         }
-        ProviderKind::Gemini => Arc::new(GeminiProvider::new(base_url, key, model.to_string())),
+        ProviderKind::Gemini => Arc::new(GeminiProvider::with_timeout(
+            base_url, key, model.to_string(), timeout,
+        )),
     }
 }
 
@@ -1347,10 +1351,11 @@ pub fn build_provider_stack(
         // capability stays missing and health says why.
         ProviderKind::Anthropic => {
             let profile = profile_for(&registry, config);
-            provider = Arc::new(AnthropicProvider::new(
+            provider = Arc::new(AnthropicProvider::with_timeout(
                 profile.base_url.clone(),
                 profile_api_key(&profile),
                 config.default_model.clone(),
+                std::time::Duration::from_millis(config.http_timeout_ms),
             ));
             embeddings = ollama_embeddings_fallback(config, "anthropic")
                 .or_else(|| openai_compatible_embeddings_fallback(config, "anthropic"));
@@ -1360,10 +1365,11 @@ pub fn build_provider_stack(
             let profile = profile_for(&registry, config);
             let key = profile_api_key(&profile);
             let base_url = profile.base_url.clone();
-            provider = Arc::new(GeminiProvider::new(
+            provider = Arc::new(GeminiProvider::with_timeout(
                 base_url.clone(),
                 key.clone(),
                 config.default_model.clone(),
+                std::time::Duration::from_millis(config.http_timeout_ms),
             ));
             embeddings = Some(Arc::new(GeminiEmbeddings::new(
                 base_url,
